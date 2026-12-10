@@ -301,7 +301,15 @@ void setup() {
         Serial.println("camera init failed");
         while (true) delay(1000);
     }
-    if (!initWifi()) {
+    bool online = initWifi();
+    // On a weak link one failed join is common, and the setup access point costs
+    // 5 minutes of not recording: with networks saved, try twice more first.
+    for (int i = 0; !online && wifiKnown() && i < 2; ++i) {
+        Serial.println("wifi: retrying in 10 s");
+        delay(10000);
+        online = initWifi();
+    }
+    if (!online) {
         Serial.println("wifi connect failed");
         blinkWifiFailed();
         // Setup access point, to pick a network from a phone. With none saved it

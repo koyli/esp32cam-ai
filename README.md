@@ -26,8 +26,8 @@ ignored.
 At each connection the camera scans and joins the strongest saved network it can
 hear, falling back to the others.
 
-**Setup mode.** If no saved network connects at boot, the white LED flashes five
-times and the camera opens an access point named `<hostname>-setup` (e.g.
+**Setup mode.** If no saved network connects at boot (it tries three times, 10 s
+apart, when networks are saved), the white LED flashes five times and the camera opens an access point named `<hostname>-setup` (e.g.
 `esp32cam-1a2b-setup`; the hostname is in the serial log). Join it from a phone:
 the sign-in page should open by itself (otherwise browse to `http://4.3.2.1/`).
 Pick a network and enter its password; the camera saves it and restarts. It
