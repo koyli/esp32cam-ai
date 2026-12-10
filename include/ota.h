@@ -31,6 +31,9 @@ void otaPoll();
 // True when the upload server should be asked for an update.
 bool otaPullDue();
 
+// Makes otaPullDue() true now (the status page's "Check for update now").
+void otaCheckSoon();
+
 // Asks the upload server and installs a newer build (restarting into it).
 // Needs the one TLS connection that fits in RAM: disconnect MQTT first.
 void otaPull();

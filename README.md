@@ -43,7 +43,8 @@ every name resolves to the setup page.
 
 While online, `http://<ip>/wifi` does the same: add a network (saves and
 restarts) or forget one. `http://<ip>/` shows status (network, signal, free
-memory, firmware build time) and `/status` the same as JSON. These pages are
+memory, firmware build, SD card space and clips waiting to upload) and
+`/status` the same as JSON. These pages are
 served only while the camera is idle, not while it records or uploads, and they
 have no password: anyone on the network (or the extender's) can change the
 camera's Wi-Fi networks.
@@ -83,7 +84,8 @@ builds are kept. nginx serves the folder at `https://<UPLOAD_HOST>/firmware/` to
 anyone with the upload token (see `server/`).
 
 About a minute after boot, and then every `OTA_CHECK_HOURS` (default 6; 0 turns
-it off), the camera asks for `latest` of its own environment. If it names a
+it off), the camera asks for `latest` of its own environment; the **Check for
+update now** button on its status page (`http://<ip>/`) asks straight away. If it names a
 different build from the one running, the camera downloads it (motion detection
 pauses meanwhile), checks the signature, and restarts into it. Builds are told
 apart by the SHA-256 of their ELF, which `/status` shows as `build`; it's not a

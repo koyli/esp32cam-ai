@@ -1,5 +1,6 @@
 #include "wifi_setup.h"
 #include "config.h"
+#include "ota.h"
 
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -333,7 +334,8 @@ static String savedPage(const String& ssid) {
 static String statusPage() {
     String h = kHead;
     h += "<meta http-equiv=refresh content=10><title>" + htmlEscape(g_host) + "</title></head><body><h2>" +
-         htmlEscape(g_host) + "</h2><p><a href='/wifi'>Wi-Fi settings</a> &middot; <a href='/status'>JSON</a></p><pre>";
+         htmlEscape(g_host) + "</h2><p><a href='/wifi'>Wi-Fi settings</a> &middot; <a href='/status'>JSON</a></p>"
+         "<form method=post action='/ota/check'><button>Check for update now</button></form><pre>";
     if (g_statusJson) h += htmlEscape(g_statusJson());
     h += "</pre></body></html>";
     return h;
@@ -388,6 +390,14 @@ static void handleClient(WiFiClient c) {
         readSaved(g_nets);
         Serial.printf("wifi: forgot %s\n", ssid.c_str());
         sendRedirect(c, 303, g_portal ? "/" : "/wifi");
+        c.stop();
+        return;
+    }
+
+    if (method == "POST" && path == "/ota/check" && !g_portal) {
+        otaCheckSoon();  // runs from the main loop once this request is done
+        Serial.println("ota: update check requested");
+        sendRedirect(c, 303, "/");
         c.stop();
         return;
     }

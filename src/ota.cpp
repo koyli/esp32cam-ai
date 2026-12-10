@@ -144,6 +144,7 @@ void otaPoll() {
 
 // ---------- pull (upload server) ----------
 bool otaPullDue() { return pullEnabled() && esp_timer_get_time() >= g_nextCheckUs; }
+void otaCheckSoon() { g_nextCheckUs = 0; }
 
 // Sends a GET to the upload server and reads the reply's headers. Returns the
 // HTTP status, or -1 if it couldn't connect; len is the body's length.
