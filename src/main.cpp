@@ -1,6 +1,5 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <esp_wifi.h>
 #include <SD_MMC.h>
 #include <esp_camera.h>
 #include <Preferences.h>
@@ -19,6 +18,8 @@
 #include "upload_client.h"
 #include "wifi_extender.h"
 #include "trailcam.h"
+#include "wifi_setup.h"
+#include "ota.h"
 
 static JpegRingBuffer ring(PRE_FRAMES);
 static MotionDetector motion(MOTION_THRESHOLD_PCT);
@@ -26,6 +27,7 @@ static MqttPublisher  mqtt;
 static ClaudeClient   claude;
 
 static char     device_id[5];  // 4 hex chars derived from the factory MAC
+static char     hostname[32];  // DHCP name, setup access point "<hostname>-setup"
 static uint32_t boot_count;    // persisted in NVS; disambiguates clips when NTP is unavailable
 
 // CRC-16/CCITT of the factory MAC, so filenames from different devices don't
@@ -40,6 +42,11 @@ static void initDeviceId() {
         }
     }
     snprintf(device_id, sizeof(device_id), "%04X", crc);
+#ifdef HOSTNAME
+    strlcpy(hostname, HOSTNAME, sizeof(hostname));
+#else
+    snprintf(hostname, sizeof(hostname), "esp32cam-%04x", crc);
+#endif
 
     Preferences prefs;
     prefs.begin("esp32cam-ai", false);
@@ -115,82 +122,9 @@ static bool initCamera() {
     return esp_camera_init(&c) == ESP_OK;
 }
 
-// Scans for the strongest known network and associates with it.
-static bool connectSta() {
-    WiFi.persistent(false);       // don't save credentials to flash
-    WiFi.disconnect(true, true);  // disconnect and erase any stored AP
-    // AP+STA keeps the extender's soft AP up while the station reconnects.
-    WiFi.mode(extenderEnabled() ? WIFI_AP_STA : WIFI_STA);
-    WiFi.setAutoReconnect(false);
-    esp_wifi_set_ps(WIFI_PS_NONE); // disable power saving — improves association reliability
-
-    int n = WiFi.scanNetworks();
-    if (n <= 0) return false;
-
-    // Find the known network with the best RSSI, saving BSSID+channel for direct connect.
-    const WifiCred* best = nullptr;
-    int32_t best_rssi    = INT32_MIN;
-    uint8_t best_bssid[6] = {};
-    uint8_t best_channel  = 0;
-    static constexpr size_t CRED_COUNT = sizeof(WIFI_CREDS) / sizeof(WIFI_CREDS[0]);
-
-    for (int i = 0; i < n; ++i) {
-        String found = WiFi.SSID(i);
-        for (size_t j = 0; j < CRED_COUNT; ++j) {
-            if (found == WIFI_CREDS[j].ssid && WiFi.RSSI(i) > best_rssi) {
-                best_rssi    = WiFi.RSSI(i);
-                best_channel = (uint8_t)WiFi.channel(i);
-                memcpy(best_bssid, WiFi.BSSID(i), 6);
-                best = &WIFI_CREDS[j];
-            }
-        }
-    }
-    WiFi.scanDelete();
-
-    if (!best) return false;
-
-    // Give the radio a moment to exit scan mode.
-    delay(200);
-
-    Serial.printf("wifi: connecting to %s ch%d (%d dBm)\n", best->ssid, best_channel, best_rssi);
-
-    // Use esp_wifi directly with BSSID+channel so the driver associates without
-    // a second internal scan — that second scan is what was producing NO_AP_FOUND.
-    wifi_config_t cfg = {};
-    strlcpy((char*)cfg.sta.ssid,     best->ssid, sizeof(cfg.sta.ssid));
-    strlcpy((char*)cfg.sta.password, best->pass, sizeof(cfg.sta.password));
-    cfg.sta.channel   = best_channel;
-    cfg.sta.bssid_set = 1;
-    memcpy(cfg.sta.bssid, best_bssid, 6);
-
-    for (int attempt = 1; attempt <= 3; ++attempt) {
-        // Full stack reset before each attempt flushes the PMKSA cache and clears
-        // any stale 802.11 auth state that causes AUTH_EXPIRE on the AP side.
-        esp_wifi_stop();
-        delay(300);
-        esp_wifi_start();
-        delay(300);
-
-        esp_wifi_set_config(WIFI_IF_STA, &cfg);
-        esp_wifi_connect();
-        uint32_t start = millis();
-        while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
-            delay(250);
-        }
-        if (WiFi.status() == WL_CONNECTED) {
-            Serial.printf("wifi: connected, IP %s\n", WiFi.localIP().toString().c_str());
-            return true;
-        }
-        Serial.printf("wifi: attempt %d failed (status %d), retrying\n", attempt, WiFi.status());
-        esp_wifi_disconnect();
-        delay(1000);
-    }
-    return false;
-}
-
 static bool initWifi() {
     stopTime();
-    bool ok = connectSta();
+    bool ok = wifiConnect(extenderEnabled());  // AP+STA keeps the extender's AP up
     extenderBegin();  // follows the station's channel; restarts after the radio reset above
     if (ok) initTime();
     return ok;
@@ -273,6 +207,51 @@ static bool ensureWifi() {
     return initWifi();
 }
 
+// SD card fields for the status JSON. The card is mounted only at boot.
+static String sdStatusJson() {
+    uint8_t type = SD_MMC.cardType();
+    if (type == CARD_NONE) return "\"sd\":\"none\"";
+    int pending = 0;
+    File dir = SD_MMC.open(SD_PENDING_DIR);
+    if (dir) {
+        for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+            if (!f.isDirectory()) pending++;
+            f.close();
+        }
+        dir.close();
+    }
+    char b[160];
+    snprintf(b, sizeof(b), "\"sd\":\"%s\",\"sd_total_mb\":%llu,\"sd_free_mb\":%llu,\"sd_pending\":%d",
+             type == CARD_SDHC ? "sdhc" : type == CARD_SD ? "sd" : type == CARD_MMC ? "mmc" : "unknown",
+             SD_MMC.totalBytes() >> 20, (SD_MMC.totalBytes() - SD_MMC.usedBytes()) >> 20, pending);
+    return b;
+}
+
+// JSON for the web status page.
+static String statusJson() {
+    String ssid = WiFi.SSID();
+    for (size_t i = 0; i < ssid.length(); i++)
+        if (ssid[i] == '"' || ssid[i] == '\\' || (uint8_t)ssid[i] < 0x20) ssid.setCharAt(i, '?');
+    char b[640];
+    snprintf(b, sizeof(b),
+             "{\"device\":\"%s\",\"hostname\":\"%s\",\"firmware\":\"%s %s\",\"build\":\"%s\",\"boot\":%lu,\"uptime_s\":%lu,"
+             "\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi_dbm\":%d,\"channel\":%d,\"time_synced\":%s,"
+             "\"free_heap\":%lu,\"min_free_heap\":%lu,\"free_psram\":%lu,\"ap_clients\":%d,\"ota\":%s}",
+             device_id, hostname, __DATE__, __TIME__, otaBuildId(), (unsigned long)boot_count, (unsigned long)(millis() / 1000),
+             WiFi.status() == WL_CONNECTED ? ssid.c_str() : "", WiFi.localIP().toString().c_str(),
+             WiFi.status() == WL_CONNECTED ? (int)WiFi.RSSI() : 0, (int)WiFi.channel(),
+             timeValid() ? "true" : "false", (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
+             (unsigned long)ESP.getFreePsram(), extenderClients(), otaEnabled() ? "true" : "false");
+    String out(b);
+    out.setCharAt(out.length() - 1, ',');  // replace the closing brace
+    return out + sdStatusJson() + "}";
+}
+
+// An update needs internal RAM for the signature check: drop the TLS connection.
+static void otaStarting() {
+    mqtt.disconnect();
+}
+
 // Five flashes so a failed connection shows without a serial cable.
 static void blinkWifiFailed() {
     pinMode(WIFI_FAIL_LED_PIN, OUTPUT);
@@ -282,6 +261,15 @@ static void blinkWifiFailed() {
         digitalWrite(WIFI_FAIL_LED_PIN, !WIFI_FAIL_LED_ON);
         delay(350);
     }
+}
+
+// Asks the upload server for newer firmware (restarts into it if there is some).
+static void checkForUpdate() {
+    if (!otaPullDue()) return;
+    ensureWifi();
+    mqtt.disconnect();  // only one TLS connection fits in internal RAM
+    otaPull();
+    resetCapture();
 }
 
 static void sendQueuedClip() {
@@ -298,7 +286,9 @@ void setup() {
     Serial.begin(115200);
     Serial.printf("\nesp32cam-ai boot, cpu %lu MHz\n", (unsigned long)getCpuFrequencyMhz());
     initDeviceId();
-    Serial.printf("device id %s, boot %lu\n", device_id, (unsigned long)boot_count);
+    Serial.printf("device id %s (%s), boot %lu, built %s %s\n", device_id, hostname, (unsigned long)boot_count,
+                  __DATE__, __TIME__);
+    wifiSetupBegin(hostname);
 
     if (!SD_MMC.begin("/sdcard", true)) {       // 1-bit mode, GPIO4 free
         Serial.println("SD init failed");
@@ -311,10 +301,26 @@ void setup() {
         Serial.println("camera init failed");
         while (true) delay(1000);
     }
-    if (!initWifi()) {
-        Serial.println("wifi connect failed (continuing)");
-        blinkWifiFailed();
+    bool online = initWifi();
+    // On a weak link one failed join is common, and the setup access point costs
+    // 5 minutes of not recording: with networks saved, try twice more first.
+    for (int i = 0; !online && wifiKnown() && i < 2; ++i) {
+        Serial.println("wifi: retrying in 10 s");
+        delay(10000);
+        online = initWifi();
     }
+    if (!online) {
+        Serial.println("wifi connect failed");
+        blinkWifiFailed();
+        // Setup access point, to pick a network from a phone. With none saved it
+        // waits for one; otherwise it closes after 5 minutes with nobody joined
+        // (a router slow to come back after a power cut, say) and the camera
+        // records offline, retrying Wi-Fi every few minutes.
+        wifiRunPortal(5 * 60 * 1000UL);
+        if (!initWifi()) Serial.println("wifi connect failed (continuing offline)");
+    }
+    webBegin(statusJson);
+    otaBegin(hostname, otaStarting);
     mqtt.begin();
 
     Serial.println("boot: recording startup clip");
@@ -323,17 +329,20 @@ void setup() {
 
 void loop() {
     mqtt.loop();
+    webPoll();
+    otaPoll();
 
-    // As an extender, the upstream link matters even when nothing is moving:
-    // retry it periodically rather than only when a clip needs uploading.
+    // Retry a lost link periodically, not only when a clip needs uploading, so the
+    // web pages and OTA come back. As an extender, the link matters more.
     static uint32_t last_wifi_check = 0;
-    if (extenderEnabled() && millis() - last_wifi_check >= 30000) {
+    if (millis() - last_wifi_check >= (extenderEnabled() ? 30000UL : 300000UL)) {
         ensureWifi();
         last_wifi_check = millis();  // from the end: a failed reconnect takes longer than the interval
     }
 
     if (trailcamDue()) collectTrailcams();
     sendQueuedClip();
+    checkForUpdate();
 
     // Idle at a low rate: decoding every frame is what keeps the CPU busy.
     static uint32_t last_frame = 0;
