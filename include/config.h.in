@@ -1,14 +1,37 @@
 #pragma once
 
+// Copy this file to config.h and fill in your real credentials; config.h is
+// gitignored.
+
 // ---------------- Wi-Fi ----------------
-// List every known network. On boot the device scans and connects to the
-// known entry with the strongest signal. Copy this file to config.h and
-// fill in your real credentials — config.h is gitignored.
+// Wi-Fi networks are kept in the camera's flash (up to 5) and set on the board:
+// if no saved network connects at boot, it opens a "<hostname>-setup" access
+// point; join it from a phone and pick one. While online, http://<ip>/wifi adds
+// or forgets networks. On boot the camera joins the strongest saved network.
+//
+// Networks listed here are copied into flash on the first boot only (when
+// nothing has been saved yet); after that this list is ignored. Empty entries
+// are skipped, so it can stay as it is.
 struct WifiCred { const char* ssid; const char* pass; };
 static const WifiCred WIFI_CREDS[] = {
-    {"SSID_1", "PASS_1"},
-    {"SSID_2", "PASS_2"},
+    {"", ""},  // e.g. {"MyNetwork", "password"}
 };
+
+// Optional password for the setup access point (8+ characters). Without it
+// the access point is open.
+// #define SETUP_AP_PASSWORD  "CHANGE_ME_8+chars"
+
+// Optional: DHCP hostname, and the setup access point's name with "-setup"
+// added. Default esp32cam-xxxx, from the device id in the serial log.
+// #define HOSTNAME  "esp32cam-garden"
+
+// ---------------- Over-the-air updates -----------
+// Password for firmware updates over Wi-Fi (pio run -e esp32cam-ota -t upload).
+// Comment out to turn OTA off. The camera also checks each update's signature,
+// so the password only decides who may try (see README).
+#define OTA_PASSWORD  "CHANGE_ME"
+// The camera's address, for the OTA upload. Give it a fixed IP in your router.
+// #define OTA_HOST  "192.168.1.50"
 
 // ---------------- Wi-Fi extender ---------
 // Uncomment to also run a Wi-Fi access point that forwards (NATs) its clients'

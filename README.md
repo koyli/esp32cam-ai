@@ -7,12 +7,93 @@ summarise it, publishes the summary over MQTT and uploads the clip.
 ## Setup
 
 Copy `include/config.h.in` to `include/config.h`, fill in your credentials,
-then `pio run -t upload`.
+then `pio run -t upload`. After that, updates can go over Wi-Fi (see
+[Over-the-air updates](#over-the-air-updates)).
 
 The build uses the [pioarduino](https://github.com/pioarduino/platform-espressif32)
 platform (Arduino-ESP32 3.x on ESP-IDF 5.x), which needs PlatformIO running on
 Python 3.10–3.14. If your `pio` uses a newer Python, run it through uv:
 `uvx --python 3.14 --from platformio pio run -t upload`.
+
+## Wi-Fi
+
+Wi-Fi networks are kept in the camera's flash, up to 5, and set from a phone or
+browser rather than compiled in. They survive OTA updates (and USB flashing,
+unless the flash is erased). On the first boot with this firmware, the networks
+in `config.h`'s `WIFI_CREDS` are copied into flash; after that the list is
+ignored.
+
+At each connection the camera scans and joins the strongest saved network it can
+hear, falling back to the others.
+
+**Setup mode.** If no saved network connects at boot, the white LED flashes five
+times and the camera opens an access point named `<hostname>-setup` (e.g.
+`esp32cam-1a2b-setup`; the hostname is in the serial log). Join it from a phone:
+the sign-in page should open by itself (otherwise browse to `http://4.3.2.1/`).
+Pick a network and enter its password; the camera saves it and restarts. It
+doesn't record in setup mode. With no networks saved it waits there; otherwise
+it gives up after 5 minutes with nobody connected (a router slow to come back
+after a power cut, say), records offline, and retries Wi-Fi every 5 minutes.
+
+The access point is open unless `SETUP_AP_PASSWORD` is set in `config.h`. Its
+address is 4.3.2.1 rather than a private 192.168.x.x one, because Android won't
+show the sign-in page when its connectivity check resolves to a private
+address, and its DHCP server hands out the camera as the DNS server so that
+every name resolves to the setup page.
+
+While online, `http://<ip>/wifi` does the same: add a network (saves and
+restarts) or forget one. `http://<ip>/` shows status (network, signal, free
+memory, firmware build time) and `/status` the same as JSON. These pages are
+served only while the camera is idle, not while it records or uploads, and they
+have no password: anyone on the network (or the extender's) can change the
+camera's Wi-Fi networks.
+
+## Over-the-air updates
+
+With `OTA_PASSWORD` set in `config.h`, the camera accepts firmware over Wi-Fi:
+
+```bash
+pio run -e esp32cam-ota -t upload            # or: -e esp32cam-trailcam-ota
+```
+
+`ota_auth.py` passes the password from `config.h`, and the camera's address from
+`OTA_HOST` there (or give `--upload-port <ip>`). There's no mDNS, so use the IP
+address; give the camera a fixed one in your router. The camera takes updates
+only while it's idle: if it's recording, uploading or collecting from trail
+cameras, the upload times out, so try again.
+
+Switching from the old single-app partition table to the OTA one
+(`partitions.csv`, two 1.9 MB slots) needs one USB flash. Saved settings are
+kept. If an update leaves the camera unable to join any network, it opens the
+setup access point.
+
+### Signed firmware
+
+The camera accepts an update only if it is signed with the project's private key
+(ECDSA P-256), so a leaked binary or OTA password can't be used to run other code
+on it. The password only gates who may try.
+
+- **Private key:** `~/.config/esp32cam-ai/ota_signing_key.pem` on the machine
+  you build on (or the path in `ESP32CAM_SIGNING_KEY`). It is not in the repo
+  and must never be. **Back it up.** If it's lost, cameras can only be updated
+  over USB, with firmware built against a new key.
+- **Public key:** `include/ota_public_key.h`, committed and compiled in.
+- `ota_sign.py` signs `firmware.bin` just before each OTA upload (into
+  `firmware_signed.bin`) and refuses to upload if the private key doesn't match
+  the public key in the header.
+- A rejected image shows in the upload log as `Unexpected response from device:
+  'Signature Verification Failed'`, but espota only warns, so the command still
+  ends in SUCCESS. The camera keeps its old firmware; a real update restarts it
+  (`uptime_s` on `/status` resets and `firmware` shows the new build time).
+- USB flashing isn't checked: anyone with the camera in hand can reflash it.
+
+New key pair, for a fresh setup (refuses to overwrite an existing key):
+
+```bash
+~/.platformio/penv/bin/python ota_sign.py --generate
+```
+
+Then flash every camera once by USB with the new public key built in.
 
 ## Poor connections
 
