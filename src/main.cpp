@@ -214,10 +214,10 @@ static String statusJson() {
         if (ssid[i] == '"' || ssid[i] == '\\' || (uint8_t)ssid[i] < 0x20) ssid.setCharAt(i, '?');
     char b[640];
     snprintf(b, sizeof(b),
-             "{\"device\":\"%s\",\"hostname\":\"%s\",\"firmware\":\"%s %s\",\"boot\":%lu,\"uptime_s\":%lu,"
+             "{\"device\":\"%s\",\"hostname\":\"%s\",\"firmware\":\"%s %s\",\"build\":\"%s\",\"boot\":%lu,\"uptime_s\":%lu,"
              "\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi_dbm\":%d,\"channel\":%d,\"time_synced\":%s,"
              "\"free_heap\":%lu,\"min_free_heap\":%lu,\"free_psram\":%lu,\"ap_clients\":%d,\"ota\":%s}",
-             device_id, hostname, __DATE__, __TIME__, (unsigned long)boot_count, (unsigned long)(millis() / 1000),
+             device_id, hostname, __DATE__, __TIME__, otaBuildId(), (unsigned long)boot_count, (unsigned long)(millis() / 1000),
              WiFi.status() == WL_CONNECTED ? ssid.c_str() : "", WiFi.localIP().toString().c_str(),
              WiFi.status() == WL_CONNECTED ? (int)WiFi.RSSI() : 0, (int)WiFi.channel(),
              timeValid() ? "true" : "false", (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
@@ -239,6 +239,15 @@ static void blinkWifiFailed() {
         digitalWrite(WIFI_FAIL_LED_PIN, !WIFI_FAIL_LED_ON);
         delay(350);
     }
+}
+
+// Asks the upload server for newer firmware (restarts into it if there is some).
+static void checkForUpdate() {
+    if (!otaPullDue()) return;
+    ensureWifi();
+    mqtt.disconnect();  // only one TLS connection fits in internal RAM
+    otaPull();
+    resetCapture();
 }
 
 static void sendQueuedClip() {
@@ -303,6 +312,7 @@ void loop() {
 
     if (trailcamDue()) collectTrailcams();
     sendQueuedClip();
+    checkForUpdate();
 
     // Idle at a low rate: decoding every frame is what keeps the CPU busy.
     static uint32_t last_frame = 0;

@@ -1,7 +1,11 @@
 # Signed OTA updates.
 #
-# As a PlatformIO post-script (the *-ota envs): signs firmware.bin just before upload and
-# sends the signed copy. The board accepts only images signed by the key whose public half is
+# As a PlatformIO post-script:
+# - in the *-ota envs, signs firmware.bin just before upload and sends the signed copy;
+# - in every env, adds a "publish" target (pio run -e <env> -t publish) that signs the build and
+#   copies it to the upload server, where cameras running that env's build pull it (see README).
+#   The destination is OTA_PUBLISH_SSH in include/config.h, e.g. "nodroid:/home/ubuntu/esp32cam-firmware".
+# The board accepts only images signed by the key whose public half is
 # in include/ota_public_key.h (ECDSA P-256, SHA-256, signature appended and padded to 512 bytes,
 # the format of the core's Update library).
 #
@@ -12,6 +16,8 @@
 # in $ESP32CAM_SIGNING_KEY. Back it up: without it, the boards can only be updated over USB.
 import os
 import re
+import shlex
+import subprocess
 import sys
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -95,17 +101,86 @@ else:
     project_dir = env.subst("$PROJECT_DIR")  # noqa: F821
     signed = os.path.join(env.subst("$BUILD_DIR"), "firmware_signed.bin")  # noqa: F821
 
-    def sign_before_upload(source, target, env):
+    def checked_key():
         if not os.path.exists(key_path()):
             sys.exit(f"ota_sign.py: no signing key at {key_path()} (set ESP32CAM_SIGNING_KEY, or run ota_sign.py --generate)")
         key = load_key()
         if public_pem(key).strip() != header_pem(project_dir).strip():
-            sys.exit(f"ota_sign.py: {key_path()} doesn't match {HEADER}; the board would reject this image")
-        size = sign_file(str(source[0]), signed, key)
+            sys.exit(f"ota_sign.py: {key_path()} doesn't match {HEADER}; the camera would reject this image")
+        return key
+
+    def sign_before_upload(source, target, env):
+        size = sign_file(str(source[0]), signed, checked_key())
         print(f"ota_sign.py: signed {size} bytes -> {signed}")
 
-    env.AddPreAction("upload", sign_before_upload)  # noqa: F821
-    cmd = env["UPLOADCMD"]  # noqa: F821  (the platform's espota command, ending "-f $SOURCE")
-    if "-f $SOURCE" not in cmd:
-        sys.exit("ota_sign.py: unexpected UPLOADCMD, can't point it at the signed image: " + cmd)
-    env.Replace(UPLOADCMD=cmd.replace("-f $SOURCE", '-f "' + signed + '"'))  # noqa: F821
+    if env.subst("$UPLOAD_PROTOCOL") == "espota":  # noqa: F821
+        env.AddPreAction("upload", sign_before_upload)  # noqa: F821
+        cmd = env["UPLOADCMD"]  # noqa: F821  (the platform's espota command, ending "-f $SOURCE")
+        if "-f $SOURCE" not in cmd:
+            sys.exit("ota_sign.py: unexpected UPLOADCMD, can't point it at the signed image: " + cmd)
+        env.Replace(UPLOADCMD=cmd.replace("-f $SOURCE", '-f "' + signed + '"'))  # noqa: F821
+
+    # ---------- publish to the upload server ----------
+    def variant(env):
+        # Must match OTA_VARIANT in src/ota.cpp.
+        for d in env.get("CPPDEFINES", []):
+            name = d[0] if isinstance(d, (list, tuple)) else d
+            if name == "TRAILCAM_BUILD":
+                return "esp32cam-trailcam"
+        return "esp32cam"
+
+    def publish_dest():
+        dest = os.environ.get("ESP32CAM_PUBLISH", "")
+        if not dest:
+            try:
+                text = open(os.path.join(project_dir, "include", "config.h")).read()
+            except OSError:
+                text = ""
+            m = re.search(r'^\s*#define\s+OTA_PUBLISH_SSH\s+"([^"]*)"', text, re.M)
+            dest = m.group(1) if m else ""
+        if ":" not in dest:
+            sys.exit('ota_sign.py: set OTA_PUBLISH_SSH in include/config.h, e.g. "nodroid:/home/ubuntu/esp32cam-firmware"')
+        return dest.split(":", 1)
+
+    def build_id(image):
+        # The ESP-IDF app description follows the image and first segment headers (32 bytes);
+        # its app_elf_sha256 field (offset 144) is what the camera reports as its build.
+        desc = image[32 : 32 + 256]
+        if desc[:4] != bytes.fromhex("3254cdab"):
+            sys.exit("ota_sign.py: firmware.bin has no app description where expected")
+        bid = desc[144:176].hex()
+        if bid == "00" * 32:
+            sys.exit("ota_sign.py: firmware.bin has no ELF SHA-256; can't identify the build")
+        return bid
+
+    def publish(source, target, env):
+        image_path = os.path.join(env.subst("$BUILD_DIR"), env.subst("${PROGNAME}.bin"))
+        bid = build_id(open(image_path, "rb").read())
+        host, root = publish_dest()
+        size = sign_file(image_path, signed, checked_key())
+        folder = f"{root.rstrip('/')}/{variant(env)}"
+        q = shlex.quote
+
+        def run(cmd):
+            print("ota_sign.py: " + " ".join(cmd))
+            if subprocess.call(cmd) != 0:
+                sys.exit("ota_sign.py: publish failed")
+
+        # Copy under a hidden name, then point "latest" at it: a camera never sees a half-copied image.
+        run(["ssh", host, f"mkdir -p {q(folder)}"])
+        run(["scp", "-q", signed, f"{host}:{folder}/.{bid}.bin.part"])
+        run(["ssh", host,
+             f"cd {q(folder)} && mv .{bid}.bin.part {bid}.bin && chmod 644 {bid}.bin"
+             f" && printf '%s\\n' {bid} > .latest.part && chmod 644 .latest.part && mv .latest.part latest"
+             # keep the 3 newest builds
+             f" && ls -1t -- *.bin | tail -n +4 | xargs -r rm --"])
+        print(f"ota_sign.py: published {variant(env)} build {bid[:12]} ({size} bytes) to {host}:{folder}")
+        print("ota_sign.py: cameras running this env's build pick it up at their next check")
+
+    env.AddCustomTarget(  # noqa: F821
+        name="publish",
+        dependencies="$BUILD_DIR/${PROGNAME}.bin",
+        actions=[publish],
+        title="Publish OTA",
+        description="Sign the firmware and publish it on the upload server for cameras to pull",
+    )

@@ -13,6 +13,8 @@ services:
       - /home/ubuntu/trailcam-review/web:/srv/cams/web:ro
       - /home/ubuntu/capture:/srv/capture:ro
       - /home/ubuntu/.config/trailcam/cams.htpasswd:/etc/nginx/cams.htpasswd:ro
+      # Signed camera firmware, published by `pio run -t publish` (the cameras pull it).
+      - /home/ubuntu/esp32cam-firmware:/srv/firmware:ro
     networks:
       - default
       # Reaches trailcam-review's web service, which records answers given on the pages.

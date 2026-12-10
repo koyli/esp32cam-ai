@@ -67,9 +67,51 @@ Switching from the old single-app partition table to the OTA one
 kept. If an update leaves the camera unable to join any network, it opens the
 setup access point.
 
+### Updates from the upload server
+
+Cameras that aren't on your LAN (or that you'd rather not update one by one)
+fetch updates themselves. Publish a build to the upload server:
+
+```bash
+pio run -e esp32cam -t publish            # or: -e esp32cam-trailcam
+```
+
+This builds and signs the firmware and copies it over ssh to `OTA_PUBLISH_SSH`
+(from `config.h`, e.g. `nodroid:/home/ubuntu/esp32cam-firmware`), into a folder
+per environment, then points that folder's `latest` file at it. The three newest
+builds are kept. nginx serves the folder at `https://<UPLOAD_HOST>/firmware/` to
+anyone with the upload token (see `server/`).
+
+About a minute after boot, and then every `OTA_CHECK_HOURS` (default 6; 0 turns
+it off), the camera asks for `latest` of its own environment. If it names a
+different build from the one running, the camera downloads it (motion detection
+pauses meanwhile), checks the signature, and restarts into it. Builds are told
+apart by the SHA-256 of their ELF, which `/status` shows as `build`; it's not a
+version number, so whatever is published is what the cameras run, older or newer.
+A network failure is retried after 30 minutes.
+
+Every camera following an environment gets the same image, including the
+settings compiled in from `config.h` (API keys, MQTT, upload token). With
+several cameras that need different settings, publish only from a config that
+suits them all.
+
+**Rollback.** A new build, pushed or pulled, starts on trial. It's marked good
+once it has Wi-Fi and has reached the upload server (or has run for 30 minutes
+with Wi-Fi if the server is down). If it crashes or restarts before then, the
+bootloader returns to the previous build, which then refuses to install that
+build again: publish a fixed one. A power cut during the trial counts too; the
+camera then stays on the old build until the next publish.
+
+On the server, create the folder before restarting the containers, or Docker
+creates it owned by root and publishing can't write to it:
+
+```bash
+mkdir -p ~/esp32cam-firmware && docker compose up -d nginx
+```
+
 ### Signed firmware
 
-The camera accepts an update only if it is signed with the project's private key
+The camera accepts an update, pushed or pulled, only if it is signed with the project's private key
 (ECDSA P-256), so a leaked binary or OTA password can't be used to run other code
 on it. The password only gates who may try.
 

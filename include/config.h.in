@@ -33,6 +33,15 @@ static const WifiCred WIFI_CREDS[] = {
 // The camera's address, for the OTA upload. Give it a fixed IP in your router.
 // #define OTA_HOST  "192.168.1.50"
 
+// The camera also pulls updates from the upload server: shortly after boot and
+// then every OTA_CHECK_HOURS, it installs the latest build published there for
+// its environment, if that differs from its own. 0 turns this off.
+// #define OTA_CHECK_HOURS  6
+// Where `pio run -e <env> -t publish` copies a signed build: an scp destination
+// on the upload server, the folder nginx serves at /firmware/ (see
+// server/docker-compose.yml). An ~/.ssh/config host alias works.
+// #define OTA_PUBLISH_SSH  "ubuntu@your-oci-hostname.example.com:/home/ubuntu/esp32cam-firmware"
+
 // ---------------- Wi-Fi extender ---------
 // Uncomment to also run a Wi-Fi access point that forwards (NATs) its clients'
 // traffic over the upstream connection above. The AP follows the upstream
