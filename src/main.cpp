@@ -207,6 +207,26 @@ static bool ensureWifi() {
     return initWifi();
 }
 
+// SD card fields for the status JSON. The card is mounted only at boot.
+static String sdStatusJson() {
+    uint8_t type = SD_MMC.cardType();
+    if (type == CARD_NONE) return "\"sd\":\"none\"";
+    int pending = 0;
+    File dir = SD_MMC.open(SD_PENDING_DIR);
+    if (dir) {
+        for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+            if (!f.isDirectory()) pending++;
+            f.close();
+        }
+        dir.close();
+    }
+    char b[160];
+    snprintf(b, sizeof(b), "\"sd\":\"%s\",\"sd_total_mb\":%llu,\"sd_free_mb\":%llu,\"sd_pending\":%d",
+             type == CARD_SDHC ? "sdhc" : type == CARD_SD ? "sd" : type == CARD_MMC ? "mmc" : "unknown",
+             SD_MMC.totalBytes() >> 20, (SD_MMC.totalBytes() - SD_MMC.usedBytes()) >> 20, pending);
+    return b;
+}
+
 // JSON for the web status page.
 static String statusJson() {
     String ssid = WiFi.SSID();
@@ -222,7 +242,9 @@ static String statusJson() {
              WiFi.status() == WL_CONNECTED ? (int)WiFi.RSSI() : 0, (int)WiFi.channel(),
              timeValid() ? "true" : "false", (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
              (unsigned long)ESP.getFreePsram(), extenderClients(), otaEnabled() ? "true" : "false");
-    return String(b);
+    String out(b);
+    out.setCharAt(out.length() - 1, ',');  // replace the closing brace
+    return out + sdStatusJson() + "}";
 }
 
 // An update needs internal RAM for the signature check: drop the TLS connection.
