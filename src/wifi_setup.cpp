@@ -334,7 +334,7 @@ static String savedPage(const String& ssid) {
 static String statusPage() {
     String h = kHead;
     h += "<meta http-equiv=refresh content=10><title>" + htmlEscape(g_host) + "</title></head><body><h2>" +
-         htmlEscape(g_host) + "</h2><p><a href='/wifi'>Wi-Fi settings</a> &middot; <a href='/status'>JSON</a></p>"
+         htmlEscape(g_host) + "</h2><p><a href='/wifi'>Wi-Fi settings</a> &middot; <a href='/status'>JSON</a> &middot; <a href='/log'>Log</a></p>"
          "<form method=post action='/ota/check'><button>Check for update now</button></form><pre>";
     if (g_statusJson) h += htmlEscape(g_statusJson());
     h += "</pre></body></html>";
@@ -411,6 +411,13 @@ static void handleClient(WiFiClient c) {
         return;
     }
 
+    if (path == "/log") {  // streamed: the log is too big to copy into internal RAM
+        c.printf("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-cache\r\n"
+                 "Connection: close\r\nContent-Length: %u\r\n\r\n", (unsigned)logTeeSize());
+        logTeeWriteTo(c);
+        c.stop();
+        return;
+    }
     if (path == "/") sendText(c, 200, "text/html", statusPage());
     else if (path == "/status") sendText(c, 200, "application/json", g_statusJson ? g_statusJson() : String("{}"));
     else if (path == "/wifi") sendText(c, 200, "text/html", wifiPage());
