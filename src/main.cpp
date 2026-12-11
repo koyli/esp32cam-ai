@@ -298,8 +298,11 @@ void setup() {
     }
     SD_MMC.mkdir(SD_PENDING_DIR);
     if (!initCamera()) {
-        Serial.println("camera init failed");
-        while (true) delay(1000);
+        // Usually the sensor not answering on its bus: a restart often brings it
+        // back, and a new build that can't start the camera is rolled back.
+        Serial.println("camera init failed, restarting in 10 s");
+        delay(10000);
+        ESP.restart();
     }
     bool online = initWifi();
     // On a weak link one failed join is common, and the setup access point costs
