@@ -159,7 +159,10 @@ static void resetCapture();
 #endif
 
 // Called with whether the camera just gave a frame. If it gives none for
-// CAMERA_STALL_S, restarts the camera; if that doesn't help, the board.
+// CAMERA_STALL_S, restarts the camera; if that doesn't help, the board. Not the
+// board while a new build is on trial: that would roll it back, and the stall is
+// more likely left over from the restart into it (the old build didn't power the
+// sensor down) than the new build's fault. It keeps restarting the camera instead.
 static void cameraWatchdog(bool got_frame) {
     static uint32_t last_frame = millis();
     static bool restarted = false;
@@ -170,7 +173,7 @@ static void cameraWatchdog(bool got_frame) {
         return;
     }
     if (millis() - last_frame < CAMERA_STALL_S * 1000UL) return;
-    if (restarted) {
+    if (restarted && !otaOnTrial()) {
         Serial.printf("camera: still no frames, restarting the board\n");
         delay(200);
         ESP.restart();  // cameraPowerDown() runs on the way

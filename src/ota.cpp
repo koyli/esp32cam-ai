@@ -255,3 +255,5 @@ void otaPull() {
     delay(500);
     ESP.restart();
 }
+
+bool otaOnTrial() { return g_pending; }

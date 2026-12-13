@@ -37,5 +37,7 @@ void otaCheckSoon();
 // Asks the upload server and installs a newer build (restarting into it).
 void otaPull();
 
+// True while a new build is on trial: restarting now would roll it back.
+bool otaOnTrial();
 // Short id of the running build (start of its ELF's SHA-256), for status.
 const char* otaBuildId();
