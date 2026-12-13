@@ -467,7 +467,7 @@ static void recordClip() {
                                         : interval_ms * 1000;
     Serial.printf("motion: %lu frames, %.1f fps, %d missed\n", (unsigned long)frames,
                   us_per_frame ? 1e6f / us_per_frame : 0.0f, missed);
-    if (full) Serial.printf("motion: clip full at %u KB, cut short\n", (unsigned)(w.size() >> 10));
+    if (full) Serial.println("motion: memory buffer full, clip cut short");
     w.end(us_per_frame);
 
     if (mem) {
