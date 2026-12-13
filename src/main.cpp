@@ -431,10 +431,13 @@ static void recordClip() {
 
     uint32_t frames  = 0;
     uint32_t first_t = 0, last_t = 0;
-    for (size_t i = 0; i < pre; ++i) {
-        for (uint32_t r = 0; r < repeat && !full; ++r) full = !w.writeFrame(ring.data(i), ring.len(i)) && mem;
+    for (size_t i = 0; i < pre && !full; ++i) {
+        uint32_t written = 0;
+        while (written < repeat && w.writeFrame(ring.data(i), ring.len(i))) ++written;
+        full = written < repeat && mem;
+        if (!written) break;
         if (!frames) first_t = ring.time(i);
-        frames += repeat;
+        frames += written;
         last_t = ring.time(i);
     }
     int missed = 0, missed_in_row = 0;
