@@ -4,8 +4,8 @@
 #include <FS.h>
 
 // A finished clip's bytes: a file on the SD card, or a buffer in PSRAM when the
-// camera has no card. The AI summary and the upload read through this, by
-// offset, so they don't care which.
+// camera has no card. The upload reads through this, by offset, so it doesn't
+// care which.
 class ClipSource {
 public:
     virtual ~ClipSource() = default;

@@ -14,8 +14,6 @@
 #include "motion_detect.h"
 #include "avi_writer.h"
 #include "clip_source.h"
-#include "claude_client.h"
-#include "mqtt_publisher.h"
 #include "clip_queue.h"
 #include "upload_client.h"
 #include "wifi_extender.h"
@@ -25,8 +23,6 @@
 
 static JpegRingBuffer ring(PRE_FRAMES);
 static MotionDetector motion(MOTION_THRESHOLD_PCT);
-static MqttPublisher  mqtt;
-static ClaudeClient   claude;
 
 static char     device_id[5];  // 4 hex chars derived from the factory MAC
 static char     hostname[32];  // DHCP name, setup access point "<hostname>-setup"
@@ -86,8 +82,8 @@ static bool haveSd() { return SD_MMC.cardType() != CARD_NONE; }
 #ifndef MEM_CLIP_MAX_KB
 #define MEM_CLIP_MAX_KB 2560   // about the biggest clips seen; longer ones are cut short
 #endif
-// PSRAM left free while a clip is in memory: the AI summary needs about 650 KB.
-static constexpr size_t MEM_CLIP_RESERVE = 900 * 1024;
+// PSRAM left free while recording a clip into memory, for everything else.
+static constexpr size_t MEM_CLIP_RESERVE = 256 * 1024;
 
 // A buffer for recording a clip into PSRAM, as big as can be spared.
 static uint8_t* allocClipBuffer(size_t& cap) {
@@ -218,7 +214,6 @@ static bool trailcamDue() { return false; }
 static void collectTrailcams() {
     Serial.println("trailcam: collection starting");
     stopTime();
-    mqtt.disconnect();
     sdPrune();
     trailcamCollect(initWifi);
     resetCapture();
@@ -272,11 +267,6 @@ static String statusJson() {
     return out + sdStatusJson() + "}";
 }
 
-// An update needs internal RAM for the signature check: drop the TLS connection.
-static void otaStarting() {
-    mqtt.disconnect();
-}
-
 // Five flashes so a failed connection shows without a serial cable.
 static void blinkWifiFailed() {
     pinMode(WIFI_FAIL_LED_PIN, OUTPUT);
@@ -292,7 +282,6 @@ static void blinkWifiFailed() {
 static void checkForUpdate() {
     if (!otaPullDue()) return;
     ensureWifi();
-    mqtt.disconnect();  // only one TLS connection fits in internal RAM
     otaPull();
     resetCapture();
 }
@@ -300,8 +289,6 @@ static void checkForUpdate() {
 static void sendQueuedClip() {
     if (!clipQueueDue()) return;
     ensureWifi();
-    // Only one TLS connection fits in internal RAM.
-    mqtt.disconnect();
     clipQueueSend();
     resetCapture();
 }
@@ -349,15 +336,13 @@ void setup() {
         if (!initWifi()) Serial.println("wifi connect failed (continuing offline)");
     }
     webBegin(statusJson);
-    otaBegin(hostname, otaStarting);
-    mqtt.begin();
+    otaBegin(hostname, nullptr);
 
     Serial.println("boot: recording startup clip");
     recordClip();
 }
 
 void loop() {
-    mqtt.loop();
     webPoll();
     otaPoll();
 
@@ -411,8 +396,8 @@ void loop() {
 }
 
 // Captures POST_FRAMES additional frames, writes the AVI containing the ring
-// buffer + new frames, asks Claude for a summary, saves it, publishes via MQTT
-// and queues both files for upload.
+// buffer + new frames, and queues it for upload. trailcam-review on the server
+// does all the analysis.
 static void recordClip() {
     char avi_path[64];
     makeClipPath(avi_path, sizeof(avi_path));
@@ -446,10 +431,13 @@ static void recordClip() {
 
     uint32_t frames  = 0;
     uint32_t first_t = 0, last_t = 0;
-    for (size_t i = 0; i < pre; ++i) {
-        for (uint32_t r = 0; r < repeat && !full; ++r) full = !w.writeFrame(ring.data(i), ring.len(i)) && mem;
+    for (size_t i = 0; i < pre && !full; ++i) {
+        uint32_t written = 0;
+        while (written < repeat && w.writeFrame(ring.data(i), ring.len(i))) ++written;
+        full = written < repeat && mem;
+        if (!written) break;
         if (!frames) first_t = ring.time(i);
-        frames += repeat;
+        frames += written;
         last_t = ring.time(i);
     }
     int missed = 0, missed_in_row = 0;
@@ -482,62 +470,16 @@ static void recordClip() {
     if (full) Serial.printf("motion: clip full at %u KB, cut short\n", (unsigned)(w.size() >> 10));
     w.end(us_per_frame);
 
-    char queued[72];
-    const char* clip = avi_path;
     if (mem) {
-        // Give back the room the clip didn't use, for the AI summary.
+        // Give back the room the clip didn't use.
         if (void* p = heap_caps_realloc(mem, w.size(), MALLOC_CAP_SPIRAM)) mem = (uint8_t*)p;
         Serial.printf("motion: clip is %u KB, in memory\n", (unsigned)(w.size() >> 10));
+        clipQueueHold(mem, w.size(), strrchr(avi_path, '/') + 1);  // the queue frees it
     } else {
         // Queue it straight away, so a power cut from here on can't lose the upload.
+        char queued[72];
         snprintf(queued, sizeof(queued), "%s%s", SD_PENDING_DIR, strrchr(avi_path, '/'));
-        clip = queued;
-        if (!SD_MMC.rename(avi_path, queued)) {
-            Serial.printf("motion: cannot queue %s\n", avi_path);
-            clip = avi_path;
-        }
-    }
-
-    ensureWifi();
-
-    // Only one TLS connection fits in internal RAM, so MQTT holds one just to publish.
-    mqtt.disconnect();
-
-    String summary, plates;
-    bool summarised;
-    if (mem) {
-        MemClipSource src(mem, w.size());
-        summarised = claude.summarise(src, CLAUDE_SAMPLE_FRAMES, summary, plates);
-    } else {
-        FileClipSource src(SD_MMC.open(clip, FILE_READ));
-        summarised = src.ok() && claude.summarise(src, CLAUDE_SAMPLE_FRAMES, summary, plates);
-    }
-    if (!summarised) {
-        summary = "{\"description\":\"(ai summary unavailable)\",\"has_vehicle\":false,\"plates\":[]}"; // file injected below
-    }
-
-    if (mem) {
-        clipQueueHold(mem, w.size(), strrchr(avi_path, '/') + 1, summary);  // the queue frees it
-    } else {
-        char txt_path[80];
-        snprintf(txt_path, sizeof(txt_path), "%s.txt", clip);
-        File t = SD_MMC.open(txt_path, FILE_WRITE);
-        if (t) { t.print(summary); t.close(); }
-    }
-
-    // Inject file path into the JSON object before publishing.
-    String payload = String("{\"file\":\"") + avi_path + "\"," + summary.substring(1);
-
-    Serial.printf("summary: %s\n", payload.c_str());
-    if (plates.length()) Serial.printf("plates: %s\n", plates.c_str());
-
-    Serial.printf("motion: publishing to %s\n", MQTT_TOPIC);
-    bool ok = mqtt.publish(MQTT_TOPIC, payload.c_str());
-    Serial.printf("motion: publish %s\n", ok ? "ok" : "failed");
-
-    if (plates.length()) {
-        Serial.printf("motion: publishing plates to %s\n", MQTT_PLATES_TOPIC);
-        mqtt.publish(MQTT_PLATES_TOPIC, plates.c_str());
+        if (!SD_MMC.rename(avi_path, queued)) Serial.printf("motion: cannot queue %s\n", avi_path);
     }
 
     clipQueueNotify();

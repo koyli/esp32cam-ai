@@ -35,7 +35,6 @@ bool otaPullDue();
 void otaCheckSoon();
 
 // Asks the upload server and installs a newer build (restarting into it).
-// Needs the one TLS connection that fits in RAM: disconnect MQTT first.
 void otaPull();
 
 // Short id of the running build (start of its ELF's SHA-256), for status.
