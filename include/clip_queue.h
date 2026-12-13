@@ -6,6 +6,16 @@
 // growing wait after a failure.
 #define SD_PENDING_DIR SD_RECORDINGS_DIR "/pending"
 
+// With no SD card, one clip waits in PSRAM instead: the queue takes ownership of
+// avi (from heap_caps_malloc) and frees it once the server has it, after three
+// failed tries, or when another clip replaces it. summary goes up beside it as
+// <name>.txt. name is the file name the server stores, without a folder.
+void clipQueueHold(uint8_t* avi, size_t len, const char* name, const String& summary);
+
+// Frees the clip waiting in memory, if any, to make room for a new recording.
+void clipQueueDropHeld();
+bool clipQueueHolding();
+
 // Call after adding files to SD_PENDING_DIR.
 void clipQueueNotify();
 

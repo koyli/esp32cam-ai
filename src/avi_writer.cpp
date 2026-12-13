@@ -7,31 +7,57 @@ namespace {
 constexpr size_t HDR_SIZE = 224;        // bytes reserved before first frame
 }
 
-bool AviWriter::begin(const char* path, uint16_t w, uint16_t h) {
-    file_ = SD_MMC.open(path, FILE_WRITE);
-    if (!file_) return false;
+void AviWriter::put(const void* data, size_t len) {
+    if (mem_) {
+        if (pos_ + len > cap_) return;  // writeFrame() checks room first
+        memcpy(mem_ + pos_, data, len);
+        pos_ += len;
+    } else {
+        file_.write(static_cast<const uint8_t*>(data), len);
+    }
+}
+
+void AviWriter::start(uint16_t w, uint16_t h) {
     width_ = w; height_ = h;
-    frame_count_ = 0; movi_size_ = 0;
+    frame_count_ = 0; movi_size_ = 0; size_ = 0;
     frame_sizes_.clear();
     frame_sizes_.reserve(128);
+    open_ = true;
 
     // Reserve space for the header — finalised in end().
     uint8_t zeros[HDR_SIZE] = {0};
-    file_.write(zeros, HDR_SIZE);
+    put(zeros, HDR_SIZE);
     // 'movi' LIST marker is written as part of the header in end(); body starts here.
+}
+
+bool AviWriter::begin(const char* path, uint16_t w, uint16_t h) {
+    file_ = SD_MMC.open(path, FILE_WRITE);
+    if (!file_) return false;
+    mem_ = nullptr;
+    start(w, h);
+    return true;
+}
+
+bool AviWriter::begin(uint8_t* buf, size_t cap, uint16_t w, uint16_t h) {
+    if (!buf || cap < HDR_SIZE + 1024) return false;
+    mem_ = buf; cap_ = cap; pos_ = 0;
+    start(w, h);
     return true;
 }
 
 bool AviWriter::writeFrame(const uint8_t* jpeg, size_t len) {
-    if (!file_) return false;
+    if (!open_) return false;
+    // In memory, leave room for this frame and the whole idx1 index (8 bytes plus
+    // 16 a frame), so end() always fits.
+    if (mem_ && pos_ + 8 + len + 1 + 8 + 16 * (frame_count_ + 1) > cap_) return false;
     uint8_t chunk[8] = {'0','0','d','c', 0,0,0,0};
     chunk[4] = (uint8_t)(len & 0xff);
     chunk[5] = (uint8_t)((len >> 8) & 0xff);
     chunk[6] = (uint8_t)((len >> 16) & 0xff);
     chunk[7] = (uint8_t)((len >> 24) & 0xff);
-    file_.write(chunk, 8);
-    file_.write(jpeg, len);
-    if (len & 1) { uint8_t pad = 0; file_.write(&pad, 1); }
+    put(chunk, 8);
+    put(jpeg, len);
+    if (len & 1) { uint8_t pad = 0; put(&pad, 1); }
     movi_size_ += 8 + len + (len & 1);
     frame_count_++;
     frame_sizes_.push_back((uint32_t)len);
@@ -39,18 +65,17 @@ bool AviWriter::writeFrame(const uint8_t* jpeg, size_t len) {
 }
 
 bool AviWriter::end(uint32_t us_per_frame) {
-    if (!file_) return false;
+    if (!open_) return false;
+    open_ = false;
 
-    auto writeFourCC = [&](const char* s) {
-        file_.write(reinterpret_cast<const uint8_t*>(s), 4);
-    };
+    auto writeFourCC = [&](const char* s) { put(s, 4); };
     auto writeU32 = [&](uint32_t v) {
         uint8_t b[4] = { uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24) };
-        file_.write(b, 4);
+        put(b, 4);
     };
     auto writeU16 = [&](uint16_t v) {
         uint8_t b[2] = { uint8_t(v), uint8_t(v >> 8) };
-        file_.write(b, 2);
+        put(b, 2);
     };
 
     // idx1 index after the movi list, so players can seek. Offsets are relative
@@ -67,8 +92,14 @@ bool AviWriter::end(uint32_t us_per_frame) {
     }
     frame_sizes_.clear();
 
-    const uint32_t file_size = file_.position();
-    if (!file_.seek(0)) { file_.close(); return false; }
+    const uint32_t file_size = mem_ ? pos_ : file_.position();
+    size_ = file_size;
+    if (mem_) {
+        pos_ = 0;
+    } else if (!file_.seek(0)) {
+        file_.close();
+        return false;
+    }
 
     if (!us_per_frame) us_per_frame = 100000UL;
     const uint32_t suggested_buf     = 100000;
@@ -139,7 +170,9 @@ bool AviWriter::end(uint32_t us_per_frame) {
     writeU32(4 + movi_size_);
     writeFourCC("movi");
 
-    file_.flush();
-    file_.close();
+    if (!mem_) {
+        file_.flush();
+        file_.close();
+    }
     return true;
 }

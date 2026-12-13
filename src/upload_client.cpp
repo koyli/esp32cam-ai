@@ -1,20 +1,23 @@
 #include "upload_client.h"
 #include "config.h"
 #include "ca_certs.h"
+#include "clip_source.h"
 
 #include <WiFiClientSecure.h>
 #include <SD_MMC.h>
 
 UploadResult uploadFile(const char* sd_path, const char* kind) {
-    File f = SD_MMC.open(sd_path, FILE_READ);
-    if (!f) {
+    FileClipSource f(SD_MMC.open(sd_path, FILE_READ));
+    if (!f.ok()) {
         Serial.printf("upload: cannot open %s\n", sd_path);
         return UploadResult::Failed;
     }
-    const size_t file_size = f.size();
-
     const char* filename = strrchr(sd_path, '/');
-    filename = filename ? filename + 1 : sd_path;
+    return uploadClip(f, filename ? filename + 1 : sd_path, kind);
+}
+
+UploadResult uploadClip(ClipSource& f, const char* filename, const char* kind) {
+    const size_t file_size = f.size();
 
     Serial.printf("upload: %s (%u bytes)\n", filename, (unsigned)file_size);
 
@@ -24,7 +27,6 @@ UploadResult uploadFile(const char* sd_path, const char* kind) {
     tls.setHandshakeTimeout(20);  // seconds; the 120 s default would stop motion detection for too long
     if (!tls.connect(UPLOAD_HOST, UPLOAD_PORT)) {
         Serial.println("upload: TLS connect failed");
-        f.close();
         return UploadResult::Failed;
     }
 
@@ -37,13 +39,13 @@ UploadResult uploadFile(const char* sd_path, const char* kind) {
     tls.printf("X-Filename: %s\r\n\r\n", filename);
 
     auto* buf = (uint8_t*)malloc(2048);
-    if (!buf) { tls.stop(); f.close(); return UploadResult::Failed; }
+    if (!buf) { tls.stop(); return UploadResult::Failed; }
 
     size_t sent = 0;
     // 60 s plus 50 ms per KB (20 KB/s): the old fixed 90 s was sized for clips.
     uint32_t deadline = millis() + 60000 + file_size / 20;
-    while (f.available() && millis() < deadline) {
-        size_t n = f.read(buf, 2048);
+    while (sent < file_size && millis() < deadline) {
+        size_t n = f.readAt(sent, buf, min((size_t)2048, file_size - sent));
         if (!n) break;
         size_t w = tls.write(buf, n);
         sent += w;
@@ -53,7 +55,6 @@ UploadResult uploadFile(const char* sd_path, const char* kind) {
         }
     }
     free(buf);
-    f.close();
     Serial.printf("upload: sent %u/%u bytes\n", (unsigned)sent, (unsigned)file_size);
     if (sent != file_size) {
         tls.stop();  // no reply is coming for a partial body
