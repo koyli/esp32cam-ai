@@ -7,6 +7,7 @@
 #include <esp_timer.h>
 #include <esp_sntp.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>
 
 #include "config.h"
 #include "camera_pins.h"
@@ -140,6 +141,48 @@ static bool initCamera() {
     c.fb_location  = CAMERA_FB_IN_PSRAM;
     c.grab_mode    = CAMERA_GRAB_LATEST;
     return esp_camera_init(&c) == ESP_OK;
+}
+
+// PWDN high powers the OV2640 down. Also run at every software restart, so the
+// sensor starts the next boot from reset as it does after a power cut, rather
+// than powered and mid-frame (after which it can give no frames at all).
+static void cameraPowerDown() {
+    if (PWDN_GPIO_NUM < 0) return;
+    pinMode(PWDN_GPIO_NUM, OUTPUT);
+    digitalWrite(PWDN_GPIO_NUM, HIGH);
+}
+
+static void resetCapture();
+
+#ifndef CAMERA_STALL_S
+#define CAMERA_STALL_S 30
+#endif
+
+// Called with whether the camera just gave a frame. If it gives none for
+// CAMERA_STALL_S, restarts the camera; if that doesn't help, the board.
+static void cameraWatchdog(bool got_frame) {
+    static uint32_t last_frame = millis();
+    static bool restarted = false;
+    if (got_frame) {
+        if (restarted) Serial.println("camera: frames again after the restart");
+        last_frame = millis();
+        restarted = false;
+        return;
+    }
+    if (millis() - last_frame < CAMERA_STALL_S * 1000UL) return;
+    if (restarted) {
+        Serial.printf("camera: still no frames, restarting the board\n");
+        delay(200);
+        ESP.restart();  // cameraPowerDown() runs on the way
+    }
+    Serial.printf("camera: no frames for %d s, restarting it\n", CAMERA_STALL_S);
+    esp_camera_deinit();
+    cameraPowerDown();
+    delay(500);
+    if (!initCamera()) Serial.println("camera: restart failed");
+    resetCapture();
+    restarted = true;
+    last_frame = millis();
 }
 
 static bool initWifi() {
@@ -310,6 +353,7 @@ void setup() {
         }
         SD_MMC.mkdir(SD_PENDING_DIR);
     }
+    esp_register_shutdown_handler(cameraPowerDown);
     if (!initCamera()) {
         // Usually the sensor not answering on its bus: a restart often brings it
         // back, and a new build that can't start the camera is rolled back.
@@ -364,6 +408,7 @@ void loop() {
     last_frame = millis();
 
     camera_fb_t* fb = esp_camera_fb_get();
+    cameraWatchdog(fb != nullptr);
     if (!fb) { delay(10); return; }
 
     static uint32_t last_heartbeat = 0;
@@ -420,7 +465,8 @@ static void recordClip() {
     bool full = false;
 
     // Pre-trigger frames are IDLE_FPS apart and an AVI has one frame rate, so
-    // each is repeated to make the lead-in play at the same speed as the rest.
+    // each is shown several times to make the lead-in play at the same speed as
+    // the rest. The repeats are index entries only, so they cost no clip room.
     const size_t   pre         = ring.size();
     const uint32_t interval_ms = 1000 / CLIP_FPS;
     uint32_t repeat = 1;
@@ -432,10 +478,10 @@ static void recordClip() {
     uint32_t frames  = 0;
     uint32_t first_t = 0, last_t = 0;
     for (size_t i = 0; i < pre && !full; ++i) {
-        uint32_t written = 0;
-        while (written < repeat && w.writeFrame(ring.data(i), ring.len(i))) ++written;
+        if (!w.writeFrame(ring.data(i), ring.len(i))) { full = mem; break; }
+        uint32_t written = 1;
+        while (written < repeat && w.repeatFrame()) ++written;
         full = written < repeat && mem;
-        if (!written) break;
         if (!frames) first_t = ring.time(i);
         frames += written;
         last_t = ring.time(i);
@@ -469,6 +515,15 @@ static void recordClip() {
                   us_per_frame ? 1e6f / us_per_frame : 0.0f, missed);
     if (full) Serial.println("motion: memory buffer full, clip cut short");
     w.end(us_per_frame);
+
+    if (!frames) {
+        // Nothing to see: the camera gave no frames (see cameraWatchdog()).
+        Serial.println("motion: no frames, clip dropped");
+        if (mem) heap_caps_free(mem);
+        else SD_MMC.remove(avi_path);
+        resetCapture();
+        return;
+    }
 
     if (mem) {
         // Give back the room the clip didn't use.
