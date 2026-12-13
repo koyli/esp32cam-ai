@@ -28,7 +28,6 @@ static uint32_t retry_s       = 0;
 static uint8_t* held       = nullptr;
 static size_t   held_len   = 0;
 static String   held_name;
-static String   held_summary;
 static int      held_tries = 0;
 
 static bool haveSd() { return SD_MMC.cardType() != CARD_NONE; }
@@ -42,10 +41,9 @@ void clipQueueDropHeld() {
     heap_caps_free(held);
     held = nullptr;
     held_len = 0;
-    held_summary = String();
 }
 
-void clipQueueHold(uint8_t* avi, size_t len, const char* name, const String& summary) {
+void clipQueueHold(uint8_t* avi, size_t len, const char* name) {
     if (held && held != avi) {
         Serial.printf("queue: dropping unsent %s for a newer clip\n", held_name.c_str());
         clipQueueDropHeld();
@@ -53,7 +51,6 @@ void clipQueueHold(uint8_t* avi, size_t len, const char* name, const String& sum
     held = avi;
     held_len = len;
     held_name = name;
-    held_summary = summary;
     held_tries = 0;
     retry_s = 0;
     wait_ms = 0;  // send it now
@@ -61,7 +58,7 @@ void clipQueueHold(uint8_t* avi, size_t len, const char* name, const String& sum
 
 static void waitAfterFailure();
 
-// Sends the clip held in memory, and its summary. Frees it when done with it.
+// Sends the clip held in memory. Frees it when done with it.
 static void sendHeld() {
     MemClipSource clip(held, held_len);
     UploadResult r = uploadClip(clip, held_name.c_str());
@@ -69,11 +66,7 @@ static void sendHeld() {
         waitAfterFailure();
         return;
     }
-    if (r == UploadResult::Ok && held_summary.length()) {
-        String txt = held_name + ".txt";
-        MemClipSource s((const uint8_t*)held_summary.c_str(), held_summary.length());
-        uploadClip(s, txt.c_str());  // best effort: the clip is what matters
-    } else if (r == UploadResult::Rejected) {
+    if (r == UploadResult::Rejected) {
         Serial.printf("queue: server refused %s\n", held_name.c_str());
     } else if (r == UploadResult::Failed) {
         Serial.printf("queue: giving up on %s after %d tries\n", held_name.c_str(), held_tries);

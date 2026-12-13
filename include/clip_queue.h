@@ -8,9 +8,9 @@
 
 // With no SD card, one clip waits in PSRAM instead: the queue takes ownership of
 // avi (from heap_caps_malloc) and frees it once the server has it, after three
-// failed tries, or when another clip replaces it. summary goes up beside it as
-// <name>.txt. name is the file name the server stores, without a folder.
-void clipQueueHold(uint8_t* avi, size_t len, const char* name, const String& summary);
+// failed tries, or when another clip replaces it. name is the file name the
+// server stores, without a folder.
+void clipQueueHold(uint8_t* avi, size_t len, const char* name);
 
 // Frees the clip waiting in memory, if any, to make room for a new recording.
 void clipQueueDropHeld();
@@ -22,8 +22,8 @@ void clipQueueNotify();
 // True when a file is waiting and no wait is in progress.
 bool clipQueueDue();
 
-// Sends the oldest waiting file, after clipQueueDue() returns true. Needs the upstream connection and the TLS
-// memory, so the caller must have closed MQTT.
+// Sends the oldest waiting file, after clipQueueDue() returns true. Needs the
+// upstream connection.
 void clipQueueSend();
 
 // Deletes uploaded files until SD_MIN_FREE_MB is free. Files still waiting to

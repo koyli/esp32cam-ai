@@ -1,8 +1,10 @@
 # esp32cam-ai
 
 Motion-triggered ESP32-CAM (AI-Thinker) recorder: keeps a ring buffer of
-frames, writes an AVI to SD when motion is detected, asks Gemini/Claude to
-summarise it, publishes the summary over MQTT and uploads the clip.
+frames, writes an AVI when motion is detected and uploads it. Clips go to the
+SD card, or into PSRAM on a camera without a working card. The cameras do no
+analysis: [trailcam-review](https://github.com/koyli/trailcam-review) on the
+server reviews the clips and sends the alerts.
 
 ## Setup
 
@@ -93,7 +95,7 @@ version number, so whatever is published is what the cameras run, older or newer
 A network failure is retried after 30 minutes.
 
 Every camera following an environment gets the same image, including the
-settings compiled in from `config.h` (API keys, MQTT, upload token). With
+settings compiled in from `config.h` (such as the upload token). With
 several cameras that need different settings, publish only from a config that
 suits them all.
 

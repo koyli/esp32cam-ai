@@ -74,44 +74,6 @@ static const WifiCred WIFI_CREDS[] = {
 #define WIFI_FAIL_LED_PIN  4
 #define WIFI_FAIL_LED_ON   HIGH
 
-// ---------------- MQTT -----------------
-#define MQTT_HOST       "broker.example.com"
-#define MQTT_PORT       8883
-#define MQTT_USER       ""
-#define MQTT_PASS       ""
-#define MQTT_TOPIC      "esp32cam-ai/events"
-#define MQTT_PLATES_TOPIC "esp32cam-ai/plates"
-#define MQTT_CLIENT_ID  "esp32cam-ai"
-
-// ---------------- AI backend -----------
-// Comment out USE_GEMINI to use Claude as primary (instead of Gemini).
-// When USE_GEMINI is set, Claude Haiku is used as a fallback if Gemini fails.
-// Leave an API key empty ("") to skip that API. With no keys at all, clips are
-// still recorded, published and uploaded, without an AI summary.
-#define USE_GEMINI
-
-// Claude — always present (primary when USE_GEMINI is not set, fallback otherwise).
-#define CLAUDE_API_HOST       "api.anthropic.com"
-#define CLAUDE_API_PATH       "/v1/messages"
-#define CLAUDE_API_KEY        "sk-ant-REPLACE_ME"
-#define CLAUDE_HAIKU_MODEL    "claude-haiku-4-5"
-
-#ifdef USE_GEMINI
-#define GEMINI_API_KEY        "REPLACE_ME"
-#define GEMINI_MODEL          "gemini-2.5-flash"
-#define GEMINI_PLATES_MODEL   "gemini-2.5-flash-lite"
-#else
-#define CLAUDE_MODEL          "claude-sonnet-5-5"
-// Extra request fields and beta header sent with CLAUDE_MODEL requests only.
-// between_tools turns off extended thinking (thinking would count against the
-// small max_tokens and isn't needed for a short JSON summary); fallbacks lets
-// the API retry a refusal on another model. Both are Sonnet 5.5-specific:
-// set both to "" if you change CLAUDE_MODEL.
-#define CLAUDE_MODEL_PARAMS   "\"thinking\":{\"type\":\"between_tools\"},\"fallbacks\":\"default\","
-#define CLAUDE_MODEL_BETA     "server-side-fallback-2026-07-01"
-#define CLAUDE_PLATES_MODEL   CLAUDE_HAIKU_MODEL
-#endif
-
 // ---------------- Capture --------------
 // Frames per second checked for motion while idle, and recorded after a trigger.
 #define IDLE_FPS          2
@@ -122,9 +84,6 @@ static const WifiCred WIFI_CREDS[] = {
 #define PRE_FRAMES        4
 #define POST_FRAMES       150
 
-// Frames sampled (evenly) from each AVI for the AI API call.
-#define CLAUDE_SAMPLE_FRAMES  4
-
 // Motion detection: pixel-difference threshold as a percentage of the frame.
 // A frame whose downsampled luma differs from the previous by more than this
 // fraction of pixels triggers a recording.
@@ -133,7 +92,7 @@ static const WifiCred WIFI_CREDS[] = {
 // Seconds after a clip finishes before motion can trigger another.
 #define MOTION_COOLDOWN_S     60
 
-// SD card path for recordings and summaries.
+// SD card path for recordings.
 #define SD_RECORDINGS_DIR     "/recordings"
 
 // Uploaded files are deleted from the SD card to keep this much space free.
@@ -147,11 +106,10 @@ static const WifiCred WIFI_CREDS[] = {
 #define UPLOAD_TOKEN  "REPLACE_ME"
 
 // ---------------- TLS ------------------
-// Servers are verified against the root CAs in include/ca_certs.h (Google Trust
-// Services for the AI APIs, Let's Encrypt for the upload server). If your MQTT
-// broker or upload host uses a different CA, give its root cert (PEM) here:
-// #define MQTT_CA_CERT   "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+// Servers are verified against the root CAs in include/ca_certs.h (Let's
+// Encrypt for the upload server). If your upload host uses a different CA, give
+// its root cert (PEM) here:
 // #define UPLOAD_CA_CERT "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
 // Uncomment to skip certificate verification entirely (not recommended: anyone
-// on the network path can read your API keys and upload token).
+// on the network path can read your upload token).
 // #define TLS_INSECURE
