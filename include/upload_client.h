@@ -8,3 +8,8 @@ enum class UploadResult { Ok, Rejected, Failed };
 // kind, if given, picks a different destination folder on the server
 // (e.g. "trailcam").
 UploadResult uploadFile(const char* sd_path, const char* kind = nullptr);
+
+// The same, from a clip in memory or an open file; filename is what the server
+// stores it as.
+class ClipSource;
+UploadResult uploadClip(ClipSource& src, const char* filename, const char* kind = nullptr);

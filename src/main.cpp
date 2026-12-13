@@ -6,12 +6,14 @@
 #include <time.h>
 #include <esp_timer.h>
 #include <esp_sntp.h>
+#include <esp_heap_caps.h>
 
 #include "config.h"
 #include "camera_pins.h"
 #include "ring_buffer.h"
 #include "motion_detect.h"
 #include "avi_writer.h"
+#include "clip_source.h"
 #include "claude_client.h"
 #include "mqtt_publisher.h"
 #include "clip_queue.h"
@@ -77,6 +79,28 @@ static void stopTime() {
 
 // <dir>/<id>_YYYYMMDD_HHMMSS.avi (UTC), or <dir>/<id>_b<boot>_<millis>.avi before
 // SNTP has synced. A numeric suffix is added if the name already exists.
+// The card is mounted only at boot. Without one, clips are recorded into PSRAM
+// and uploaded from there (see clipQueueHold).
+static bool haveSd() { return SD_MMC.cardType() != CARD_NONE; }
+
+#ifndef MEM_CLIP_MAX_KB
+#define MEM_CLIP_MAX_KB 2560   // about the biggest clips seen; longer ones are cut short
+#endif
+// PSRAM left free while a clip is in memory: the AI summary needs about 650 KB.
+static constexpr size_t MEM_CLIP_RESERVE = 900 * 1024;
+
+// A buffer for recording a clip into PSRAM, as big as can be spared.
+static uint8_t* allocClipBuffer(size_t& cap) {
+    clipQueueDropHeld();  // an unsent clip gives way to the new one
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+    cap = largest > MEM_CLIP_RESERVE ? min(largest - MEM_CLIP_RESERVE, (size_t)MEM_CLIP_MAX_KB * 1024) : 0;
+    if (cap < 256 * 1024) {
+        Serial.printf("motion: only %u KB of PSRAM free, not recording\n", (unsigned)(largest >> 10));
+        return nullptr;
+    }
+    return (uint8_t*)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
+}
+
 static void makeClipPath(char* out, size_t n) {
     char stem[48];
     time_t now = time(nullptr);
@@ -91,7 +115,7 @@ static void makeClipPath(char* out, size_t n) {
                  (unsigned long)boot_count, (unsigned long)millis());
     }
     snprintf(out, n, "%s.avi", stem);
-    for (int i = 1; SD_MMC.exists(out) && i < 100; ++i) {
+    for (int i = 1; haveSd() && SD_MMC.exists(out) && i < 100; ++i) {
         snprintf(out, n, "%s_%d.avi", stem, i);
     }
 }
@@ -210,7 +234,8 @@ static bool ensureWifi() {
 // SD card fields for the status JSON. The card is mounted only at boot.
 static String sdStatusJson() {
     uint8_t type = SD_MMC.cardType();
-    if (type == CARD_NONE) return "\"sd\":\"none\"";
+    if (type == CARD_NONE)
+        return String("\"sd\":\"none\",\"clip_in_memory\":") + (clipQueueHolding() ? "true" : "false");
     int pending = 0;
     File dir = SD_MMC.open(SD_PENDING_DIR);
     if (dir) {
@@ -291,12 +316,13 @@ void setup() {
     wifiSetupBegin(hostname);
 
     if (!SD_MMC.begin("/sdcard", true)) {       // 1-bit mode, GPIO4 free
-        Serial.println("SD init failed");
+        Serial.println("SD init failed: clips will be kept in memory until uploaded");
+    } else {
+        if (!SD_MMC.exists(SD_RECORDINGS_DIR)) {
+            SD_MMC.mkdir(SD_RECORDINGS_DIR);
+        }
+        SD_MMC.mkdir(SD_PENDING_DIR);
     }
-    if (!SD_MMC.exists(SD_RECORDINGS_DIR)) {
-        SD_MMC.mkdir(SD_RECORDINGS_DIR);
-    }
-    SD_MMC.mkdir(SD_PENDING_DIR);
     if (!initCamera()) {
         // Usually the sensor not answering on its bus: a restart often brings it
         // back, and a new build that can't start the camera is rolled back.
@@ -343,7 +369,7 @@ void loop() {
         last_wifi_check = millis();  // from the end: a failed reconnect takes longer than the interval
     }
 
-    if (trailcamDue()) collectTrailcams();
+    if (haveSd() && trailcamDue()) collectTrailcams();  // collection stores to the card
     sendQueuedClip();
     checkForUpdate();
 
@@ -393,7 +419,20 @@ static void recordClip() {
     Serial.printf("motion: recording %s\n", avi_path);
 
     AviWriter w;
-    if (!w.begin(avi_path, 640, 480)) return;
+    uint8_t* mem = nullptr;  // the clip, when there's no SD card
+    if (haveSd()) {
+        if (!w.begin(avi_path, 640, 480)) return;
+    } else {
+        size_t cap;
+        mem = allocClipBuffer(cap);
+        if (!w.begin(mem, cap, 640, 480)) {
+            if (mem) heap_caps_free(mem);
+            Serial.println("motion: no memory for a clip");
+            resetCapture();
+            return;
+        }
+    }
+    bool full = false;
 
     // Pre-trigger frames are IDLE_FPS apart and an AVI has one frame rate, so
     // each is repeated to make the lead-in play at the same speed as the rest.
@@ -408,36 +447,55 @@ static void recordClip() {
     uint32_t frames  = 0;
     uint32_t first_t = 0, last_t = 0;
     for (size_t i = 0; i < pre; ++i) {
-        for (uint32_t r = 0; r < repeat; ++r) w.writeFrame(ring.data(i), ring.len(i));
+        for (uint32_t r = 0; r < repeat && !full; ++r) full = !w.writeFrame(ring.data(i), ring.len(i)) && mem;
         if (!frames) first_t = ring.time(i);
         frames += repeat;
         last_t = ring.time(i);
     }
-    for (int i = 0; i < POST_FRAMES; ++i) {
+    int missed = 0, missed_in_row = 0;
+    for (int i = 0; i < POST_FRAMES && !full; ++i) {
         if (frames) {
             while (millis() - last_t < interval_ms) delay(1);
         }
         camera_fb_t* f = esp_camera_fb_get();
-        if (!f) continue;
+        if (!f) {
+            // Each miss is a driver timeout of seconds: give up rather than stall.
+            ++missed;
+            if (++missed_in_row >= 3) {
+                Serial.println("motion: camera stopped giving frames, ending the clip");
+                break;
+            }
+            continue;
+        }
+        missed_in_row = 0;
         uint32_t t = millis();
-        w.writeFrame(f->buf, f->len);
+        full = !w.writeFrame(f->buf, f->len) && mem;
         esp_camera_fb_return(f);
+        if (full) break;
         if (!frames++) first_t = t;
         last_t = t;
     }
     uint32_t us_per_frame = frames >= 2 ? (uint32_t)((uint64_t)(last_t - first_t) * 1000 / (frames - 1))
                                         : interval_ms * 1000;
-    Serial.printf("motion: %lu frames, %.1f fps\n", (unsigned long)frames,
-                  us_per_frame ? 1e6f / us_per_frame : 0.0f);
+    Serial.printf("motion: %lu frames, %.1f fps, %d missed\n", (unsigned long)frames,
+                  us_per_frame ? 1e6f / us_per_frame : 0.0f, missed);
+    if (full) Serial.printf("motion: clip full at %u KB, cut short\n", (unsigned)(w.size() >> 10));
     w.end(us_per_frame);
 
-    // Queue it straight away, so a power cut from here on can't lose the upload.
     char queued[72];
-    snprintf(queued, sizeof(queued), "%s%s", SD_PENDING_DIR, strrchr(avi_path, '/'));
-    const char* clip = queued;
-    if (!SD_MMC.rename(avi_path, queued)) {
-        Serial.printf("motion: cannot queue %s\n", avi_path);
-        clip = avi_path;
+    const char* clip = avi_path;
+    if (mem) {
+        // Give back the room the clip didn't use, for the AI summary.
+        if (void* p = heap_caps_realloc(mem, w.size(), MALLOC_CAP_SPIRAM)) mem = (uint8_t*)p;
+        Serial.printf("motion: clip is %u KB, in memory\n", (unsigned)(w.size() >> 10));
+    } else {
+        // Queue it straight away, so a power cut from here on can't lose the upload.
+        snprintf(queued, sizeof(queued), "%s%s", SD_PENDING_DIR, strrchr(avi_path, '/'));
+        clip = queued;
+        if (!SD_MMC.rename(avi_path, queued)) {
+            Serial.printf("motion: cannot queue %s\n", avi_path);
+            clip = avi_path;
+        }
     }
 
     ensureWifi();
@@ -446,14 +504,26 @@ static void recordClip() {
     mqtt.disconnect();
 
     String summary, plates;
-    if (!claude.summarise(clip, CLAUDE_SAMPLE_FRAMES, summary, plates)) {
+    bool summarised;
+    if (mem) {
+        MemClipSource src(mem, w.size());
+        summarised = claude.summarise(src, CLAUDE_SAMPLE_FRAMES, summary, plates);
+    } else {
+        FileClipSource src(SD_MMC.open(clip, FILE_READ));
+        summarised = src.ok() && claude.summarise(src, CLAUDE_SAMPLE_FRAMES, summary, plates);
+    }
+    if (!summarised) {
         summary = "{\"description\":\"(ai summary unavailable)\",\"has_vehicle\":false,\"plates\":[]}"; // file injected below
     }
 
-    char txt_path[80];
-    snprintf(txt_path, sizeof(txt_path), "%s.txt", clip);
-    File t = SD_MMC.open(txt_path, FILE_WRITE);
-    if (t) { t.print(summary); t.close(); }
+    if (mem) {
+        clipQueueHold(mem, w.size(), strrchr(avi_path, '/') + 1, summary);  // the queue frees it
+    } else {
+        char txt_path[80];
+        snprintf(txt_path, sizeof(txt_path), "%s.txt", clip);
+        File t = SD_MMC.open(txt_path, FILE_WRITE);
+        if (t) { t.print(summary); t.close(); }
+    }
 
     // Inject file path into the JSON object before publishing.
     String payload = String("{\"file\":\"") + avi_path + "\"," + summary.substring(1);

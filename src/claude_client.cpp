@@ -4,7 +4,6 @@
 
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
-#include <SD_MMC.h>
 #include <mbedtls/base64.h>
 #include <esp_heap_caps.h>
 #include <stdarg.h>
@@ -28,21 +27,22 @@ static constexpr size_t BODY_TAIL_RESERVE = 2048;
 struct ChunkInfo { uint32_t data_offset; uint32_t size; };
 
 // Single-pass scan of '00dc' chunks starting at MOVI_DATA_OFFSET.
-static size_t scanFrames(File& f, ChunkInfo* out, size_t max) {
+static size_t scanFrames(ClipSource& f, ChunkInfo* out, size_t max) {
     size_t count = 0;
-    if (!f.seek(MOVI_DATA_OFFSET)) return 0;
+    size_t pos = MOVI_DATA_OFFSET;
 
     uint8_t hdr[8];
-    while (count < max && f.read(hdr, 8) == 8) {
+    while (count < max && f.readAt(pos, hdr, 8) == 8) {
+        pos += 8;
         uint32_t sz = (uint32_t)hdr[4]
                     | ((uint32_t)hdr[5] << 8)
                     | ((uint32_t)hdr[6] << 16)
                     | ((uint32_t)hdr[7] << 24);
 
         if (hdr[0]=='0' && hdr[1]=='0' && hdr[2]=='d' && hdr[3]=='c') {
-            out[count++] = { (uint32_t)f.position(), sz };
+            out[count++] = { (uint32_t)pos, sz };
         }
-        if (!f.seek(f.position() + sz + (sz & 1))) break;
+        pos += sz + (sz & 1);
     }
     return count;
 }
@@ -338,7 +338,7 @@ static String joinPlates(JsonDocument& inner) {
     return plates;
 }
 
-bool ClaudeClient::summarise(const char* avi_path, uint8_t sample_count, String& out, String& plates) {
+bool ClaudeClient::summarise(ClipSource& f, uint8_t sample_count, String& out, String& plates) {
     if (!HAVE_PRIMARY_KEY && !HAVE_CLAUDE_KEY) {
         Serial.println("ai: no API keys set, skipping");
         return false;
@@ -363,16 +363,9 @@ bool ClaudeClient::summarise(const char* avi_path, uint8_t sample_count, String&
             return false;
         }
 
-        File f = SD_MMC.open(avi_path, FILE_READ);
-        if (!f) {
-            Serial.printf("ai: cannot open %s\n", avi_path);
-            return false;
-        }
-
         size_t total = scanFrames(f, infos.as<ChunkInfo>(), MAX_FRAME_SLOTS);
         Serial.printf("ai: %u frames found in AVI\n", (unsigned)total);
         if (total == 0) {
-            f.close();
             return false;
         }
 
@@ -384,8 +377,7 @@ bool ClaudeClient::summarise(const char* avi_path, uint8_t sample_count, String&
         for (uint8_t i = 0; i < sample_count; ++i) {
             const ChunkInfo& ci = infos.as<ChunkInfo>()[frameIndex(i, sample_count, total)];
             if (ci.size == 0 || ci.size > JPEG_BUF_SIZE) continue;
-            if (!f.seek(ci.data_offset)) continue;
-            if ((size_t)f.read(jpeg.as<uint8_t>(), ci.size) != ci.size) continue;
+            if (f.readAt(ci.data_offset, jpeg.as<uint8_t>(), ci.size) != ci.size) continue;
 
             if (i == mid_sample) {
                 memcpy(mid_frame.p, jpeg.p, ci.size);
@@ -398,7 +390,6 @@ bool ClaudeClient::summarise(const char* avi_path, uint8_t sample_count, String&
             }
             first = false;
         }
-        f.close();
 
         if (!endRequest(req, pos, PRIMARY_IS_GEMINI, SCENE_PROMPT, 512, !first)) {
             Serial.println("ai: request body overflow");
