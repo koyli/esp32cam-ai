@@ -20,8 +20,8 @@ void AviWriter::put(const void* data, size_t len) {
 void AviWriter::start(uint16_t w, uint16_t h) {
     width_ = w; height_ = h;
     frame_count_ = 0; movi_size_ = 0; size_ = 0;
-    frame_sizes_.clear();
-    frame_sizes_.reserve(128);
+    index_.clear();
+    index_.reserve(256);
     open_ = true;
 
     // Reserve space for the header — finalised in end().
@@ -58,9 +58,18 @@ bool AviWriter::writeFrame(const uint8_t* jpeg, size_t len) {
     put(chunk, 8);
     put(jpeg, len);
     if (len & 1) { uint8_t pad = 0; put(&pad, 1); }
+    // Offsets are relative to the 'movi' fourcc; the first chunk header follows it at 4.
+    index_.push_back({4 + movi_size_, (uint32_t)len});
     movi_size_ += 8 + len + (len & 1);
     frame_count_++;
-    frame_sizes_.push_back((uint32_t)len);
+    return true;
+}
+
+bool AviWriter::repeatFrame() {
+    if (!open_ || index_.empty()) return false;
+    if (mem_ && pos_ + 8 + 16 * (frame_count_ + 1) > cap_) return false;
+    index_.push_back(index_.back());
+    frame_count_++;
     return true;
 }
 
@@ -78,19 +87,18 @@ bool AviWriter::end(uint32_t us_per_frame) {
         put(b, 2);
     };
 
-    // idx1 index after the movi list, so players can seek. Offsets are relative
-    // to the 'movi' fourcc; the first chunk header follows it at offset 4.
+    // idx1 index after the movi list. Players take the frames from it in order,
+    // so a repeated frame is an entry pointing at an earlier chunk.
     writeFourCC("idx1");
-    writeU32(16 * (uint32_t)frame_sizes_.size());
-    uint32_t offset = 4;
-    for (uint32_t sz : frame_sizes_) {
+    writeU32(16 * (uint32_t)index_.size());
+    for (const IndexEntry& e : index_) {
         writeFourCC("00dc");
         writeU32(0x10);                   // AVIIF_KEYFRAME (every MJPEG frame is)
-        writeU32(offset);
-        writeU32(sz);
-        offset += 8 + sz + (sz & 1);
+        writeU32(e.offset);
+        writeU32(e.size);
     }
-    frame_sizes_.clear();
+    index_.clear();
+    index_.shrink_to_fit();
 
     const uint32_t file_size = mem_ ? pos_ : file_.position();
     size_ = file_size;
