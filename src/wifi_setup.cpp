@@ -406,6 +406,14 @@ static String statusPage() {
 static void handleClient(WiFiClient c) {
     c.setTimeout(1000);  // ms (Arduino core 3.x), for readStringUntil
     String line = c.readStringUntil('\n');  // "GET /path HTTP/1.1"
+    if (line.length() <= 1) {
+        // Nothing asked: a browser's spare connection, opened ahead of the next
+        // click. Answering it (with the status page, as before) meant the click
+        // sent on it later got that page instead of what was asked for. Closing
+        // it unanswered makes the browser send the click on a new connection.
+        c.stop();
+        return;
+    }
     int contentLength = 0;
     String auth;
     while (c.connected()) {  // headers: only Content-Length and Authorization matter
