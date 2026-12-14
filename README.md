@@ -66,6 +66,12 @@ and a new password. If you've forgotten it, erase the flash over USB
 (`esptool.py erase_flash`, which also wipes the saved networks), then flash
 again: an ordinary flash keeps it.
 
+**Camera name.** `/wifi` has a "Camera name" field (also in the setup page's
+form), e.g. `back garden`. Uploads carry it, and the upload server files each
+camera's clips in `motion/esp32cam/<id>/` with the name in `.name` there, which
+trailcam-review shows in its reports and alerts in place of the id. `/status`
+shows it as `name`.
+
 **Restart.** The status page's "Restart camera" button (password-protected
 like the rest) powers the camera sensor down for a second and restarts through a
 short deep sleep, the nearest firmware gets to pressing the reset button.

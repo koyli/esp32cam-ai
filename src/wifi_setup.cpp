@@ -2,6 +2,7 @@
 #include "config.h"
 #include "ota.h"
 #include "web_auth.h"
+#include "camera_name.h"
 
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -315,6 +316,9 @@ static String wifiPage() {
     h += "<h3>Add a network</h3><form method=post action='/wifi/save'>"
          "<label>Network<input id=ssid name=ssid maxlength=32 required autocapitalize=off autocorrect=off></label>"
          "<label>Password<input name=pass type=password maxlength=63></label>";
+    const String nameField = "<label>Camera name (optional, e.g. back garden)<input name=camname maxlength=" +
+                             String(kCameraNameMax) + " value=\"" + htmlEscape(cameraName()) + "\"></label>";
+    if (g_portal) h += nameField;
     if (!webAuthSet())
         h += "<p>Choose a camera password too. It protects these settings and the snapshot page; "
              "your browser asks for it (any user name).</p>" + newPassFields;
@@ -352,6 +356,9 @@ static String wifiPage() {
              "next reconnect.</p>";
     }
     if (!g_portal) {
+        h += "<h3>Camera name</h3><p>Shown in trailcam-review's reports and alerts instead of the camera's id (" +
+             htmlEscape(g_host) + ").</p><form method=post action='/name'>" + nameField +
+             "<button>Save name</button></form>";
         h += "<h3>Camera password</h3>";
         if (webAuthSet()) h += "<p>Set. To change it:</p>";
         else h += "<p class=err>None yet, so the snapshot page is off and anyone on this network can change "
@@ -372,8 +379,9 @@ static String savedPage(const String& ssid) {
 
 static String statusPage() {
     String h = kHead;
-    h += "<meta http-equiv=refresh content=10><title>" + htmlEscape(g_host) + "</title></head><body><h2>" +
-         htmlEscape(g_host) + "</h2><p><a href='/wifi'>Wi-Fi settings</a> &middot; <a href='/status'>JSON</a> &middot; <a href='/log'>Log</a> &middot; <a href='/snap'>Snapshot</a></p>"
+    const String title = cameraName().length() ? cameraName() + " (" + g_host + ")" : String(g_host);
+    h += "<meta http-equiv=refresh content=10><title>" + htmlEscape(title) + "</title></head><body><h2>" +
+         htmlEscape(title) + "</h2><p><a href='/wifi'>Wi-Fi settings</a> &middot; <a href='/status'>JSON</a> &middot; <a href='/log'>Log</a> &middot; <a href='/snap'>Snapshot</a></p>"
          "<form method=post action='/ota/check'><button>Check for update now</button></form>"
          "<form method=post action='/restart'><button>Restart camera</button>";
     if (otaOnTrial()) h += " <b>A new build is on trial: restarting now goes back to the previous one.</b>";
@@ -446,6 +454,13 @@ static void handleClient(WiFiClient c) {
             c.stop();
             return;
         }
+        String camname = formValue(body, "camname");
+        if (camname.length() && !setCameraName(camname)) {
+            sendText(c, 400, "text/plain",
+                     "The camera name may have up to 32 letters, digits, spaces, '.', '-' or '_'. Go back and try again.\n");
+            c.stop();
+            return;
+        }
         if (!webAuthSet()) {
             String np = newPassword();
             if (np.isEmpty()) return;
@@ -474,6 +489,16 @@ static void handleClient(WiFiClient c) {
         // for a network and a new password.
         if (g_nets.empty() && formValue(body, "clearpass") == "1") webAuthClear();
         sendRedirect(c, 303, g_portal ? "/" : "/wifi");
+        c.stop();
+        return;
+    }
+
+    if (method == "POST" && path == "/name" && !g_portal) {
+        if (locked()) return;
+        if (!setCameraName(formValue(body, "camname")))
+            sendText(c, 400, "text/plain",
+                     "The camera name may have up to 32 letters, digits, spaces, '.', '-' or '_'. Go back and try again.\n");
+        else sendRedirect(c, 303, "/wifi");
         c.stop();
         return;
     }
