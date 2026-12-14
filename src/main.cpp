@@ -217,8 +217,17 @@ static void cameraOff() {
 #define CAMERA_REBOOT_S 90   // and the board after this long (restarting the camera alone rarely helps)
 #endif
 #ifndef CAMERA_REBOOT_AGAIN_S
-#define CAMERA_REBOOT_AGAIN_S 1800  // or this long, if that restart didn't help either
+#define CAMERA_REBOOT_AGAIN_S 1800  // or this long, after CAMERA_REBOOT_TRIES that didn't help
 #endif
+#ifndef CAMERA_REBOOT_TRIES
+#define CAMERA_REBOOT_TRIES 3
+#endif
+
+// Restarts the watchdog has made in a row for the camera. In RTC memory, which
+// survives restarts; the magic number tells it from power-on garbage.
+RTC_NOINIT_ATTR static uint32_t cam_reboots_magic;
+RTC_NOINIT_ATTR static uint32_t cam_reboots;
+static constexpr uint32_t kCamRebootsMagic = 0x43414d52;  // "CAMR"
 
 static uint32_t last_good_frame = 0;  // millis() of the camera's last frame
 
@@ -226,24 +235,32 @@ static uint32_t last_good_frame = 0;  // millis() of the camera's last frame
 // gives none then). Without frames, restarts the camera after CAMERA_STALL_S and
 // every CAMERA_RETRY_S after, and the board (hardRestart()) after
 // CAMERA_REBOOT_S: on 2372, a camera stuck after a software restart failed every
-// re-init but started after the deep-sleep restart. If this boot was such a
-// restart already, the camera may be dead, so the next waits CAMERA_REBOOT_AGAIN_S;
-// the board stays online meanwhile either way. Not the board while a new build is
+// re-init but usually started after the deep-sleep restart. After
+// CAMERA_REBOOT_TRIES such restarts in a row the camera may be dead, so the next
+// wait CAMERA_REBOOT_AGAIN_S; the board stays online meanwhile either way. Not the board while a new build is
 // on trial: that would roll it back, and the stall is more likely left over from
 // the restart into it than the new build's fault; it's marked good after a minute.
 static void cameraWatchdog(bool got_frame) {
     static uint32_t last_try = 0;
     static int tries = 0;
     const uint32_t now = millis();
+    if (cam_reboots_magic != kCamRebootsMagic) {
+        cam_reboots_magic = kCamRebootsMagic;
+        cam_reboots = 0;
+    }
     if (got_frame) {
-        if (tries) Serial.println("camera: frames again");
+        if (tries || cam_reboots) Serial.println("camera: frames again");
         last_good_frame = now;
         tries = 0;
+        cam_reboots = 0;
         return;
     }
     const uint32_t since = now - last_good_frame;
-    const uint32_t reboot_s = esp_reset_reason() == ESP_RST_DEEPSLEEP ? CAMERA_REBOOT_AGAIN_S : CAMERA_REBOOT_S;
-    if (since >= reboot_s * 1000UL && !otaOnTrial()) hardRestart("camera gave no frames");
+    const uint32_t reboot_s = cam_reboots < CAMERA_REBOOT_TRIES ? CAMERA_REBOOT_S : CAMERA_REBOOT_AGAIN_S;
+    if (since >= reboot_s * 1000UL && !otaOnTrial()) {
+        ++cam_reboots;
+        hardRestart("camera gave no frames");
+    }
     if (since < CAMERA_STALL_S * 1000UL) return;
     if (tries && now - last_try < CAMERA_RETRY_S * 1000UL) return;
     ++tries;
