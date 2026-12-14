@@ -1,4 +1,5 @@
 #include "upload_client.h"
+#include "wifi_setup.h"
 #include "camera_name.h"
 #include "config.h"
 #include "ca_certs.h"
@@ -51,6 +52,7 @@ UploadResult uploadClip(ClipSource& f, const char* filename, const char* kind) {
         if (!n) break;
         size_t w = tls.write(buf, n);
         sent += w;
+        webPoll();  // pages answer during an upload (they're 3 KB at most)
         if (w != n) {
             Serial.printf("upload: write stalled at %u/%u\n", (unsigned)sent, (unsigned)file_size);
             break;
@@ -64,7 +66,10 @@ UploadResult uploadClip(ClipSource& f, const char* filename, const char* kind) {
     }
 
     uint32_t t0 = millis();
-    while (!tls.available() && millis() - t0 < 15000) delay(10);
+    while (!tls.available() && millis() - t0 < 15000) {
+        webPoll();
+        delay(10);
+    }
     String status = tls.readStringUntil('\n');
     tls.stop();
     status.trim();

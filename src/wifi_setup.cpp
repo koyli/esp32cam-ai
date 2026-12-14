@@ -596,9 +596,15 @@ void webBegin(String (*status_json)(), bool (*snap)(WiFiClient&), void (*restart
 }
 
 void webPoll() {
-    if (!g_serverUp) return;
+    // Also called from inside recording and uploading, so pages answer while the
+    // camera is busy; a request handled here never starts another.
+    static bool busy = false;
+    if (!g_serverUp || busy) return;
     WiFiClient c = g_server.accept();
-    if (c) handleClient(c);
+    if (!c) return;
+    busy = true;
+    handleClient(c);
+    busy = false;
 }
 
 // ---------- setup portal ----------
