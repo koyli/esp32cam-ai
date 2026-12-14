@@ -431,13 +431,13 @@ static String statusJson() {
     snprintf(b, sizeof(b),
              "{\"device\":\"%s\",\"hostname\":\"%s\",\"firmware\":\"%s %s\",\"build\":\"%s\",\"boot\":%lu,\"uptime_s\":%lu,"
              "\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi_dbm\":%d,\"channel\":%d,\"time_synced\":%s,"
-             "\"free_heap\":%lu,\"min_free_heap\":%lu,\"free_psram\":%lu,\"ap_clients\":%d,\"ota\":%s,"
+             "\"free_heap\":%lu,\"min_free_heap\":%lu,\"free_psram\":%lu,\"psram_total\":%lu,\"ap_clients\":%d,\"ota\":%s,"
              "\"reset_reason\":\"%s\",\"frame_age_s\":%lu}",
              device_id, hostname, __DATE__, __TIME__, otaBuildId(), (unsigned long)boot_count, (unsigned long)(millis() / 1000),
              WiFi.status() == WL_CONNECTED ? ssid.c_str() : "", WiFi.localIP().toString().c_str(),
              WiFi.status() == WL_CONNECTED ? (int)WiFi.RSSI() : 0, (int)WiFi.channel(),
              timeValid() ? "true" : "false", (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
-             (unsigned long)ESP.getFreePsram(), extenderClients(), otaEnabled() ? "true" : "false",
+             (unsigned long)ESP.getFreePsram(), (unsigned long)ESP.getPsramSize(), extenderClients(), otaEnabled() ? "true" : "false",
              resetReason(), (unsigned long)((millis() - last_good_frame) / 1000));
     String out(b);
     out.setCharAt(out.length() - 1, ',');  // replace the closing brace
@@ -502,7 +502,8 @@ static bool sendSnap(WiFiClient& c) {
 void setup() {
     setCpuFrequencyMhz(160);  // the default 240 MHz runs warmer, for little gain here
     Serial.begin(115200);
-    Serial.printf("\nesp32cam-ai boot, cpu %lu MHz\n", (unsigned long)getCpuFrequencyMhz());
+    Serial.printf("\nesp32cam-ai boot, cpu %lu MHz, psram %lu KB\n", (unsigned long)getCpuFrequencyMhz(),
+                  (unsigned long)(ESP.getPsramSize() >> 10));
     initDeviceId();
     Serial.printf("device id %s (%s), boot %lu, built %s %s\n", device_id, hostname, (unsigned long)boot_count,
                   __DATE__, __TIME__);
