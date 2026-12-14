@@ -1,4 +1,5 @@
 #include "upload_client.h"
+#include "camera_name.h"
 #include "config.h"
 #include "ca_certs.h"
 #include "clip_source.h"
@@ -36,6 +37,7 @@ UploadResult uploadClip(ClipSource& f, const char* filename, const char* kind) {
     tls.printf("Content-Length: %u\r\n", (unsigned)file_size);
     tls.printf("X-Upload-Token: %s\r\n", UPLOAD_TOKEN);
     if (kind) tls.printf("X-Upload-Kind: %s\r\n", kind);
+    if (cameraName().length()) tls.printf("X-Camera-Name: %s\r\n", cameraName().c_str());
     tls.printf("X-Filename: %s\r\n\r\n", filename);
 
     auto* buf = (uint8_t*)malloc(2048);

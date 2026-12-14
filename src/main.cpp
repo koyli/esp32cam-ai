@@ -22,6 +22,7 @@
 #include "trailcam.h"
 #include "wifi_setup.h"
 #include "ota.h"
+#include "camera_name.h"
 
 static JpegRingBuffer ring(PRE_FRAMES);
 static MotionDetector motion(MOTION_THRESHOLD_PCT);
@@ -411,7 +412,7 @@ static String statusJson() {
              resetReason(), (unsigned long)((millis() - last_good_frame) / 1000));
     String out(b);
     out.setCharAt(out.length() - 1, ',');  // replace the closing brace
-    return out + sdStatusJson() + "}";
+    return out + "\"name\":\"" + cameraName() + "\"," + sdStatusJson() + "}";  // name: no '"' or '\\' allowed
 }
 
 // Five flashes so a failed connection shows without a serial cable.
