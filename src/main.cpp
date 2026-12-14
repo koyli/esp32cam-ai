@@ -665,7 +665,10 @@ static void recordClip(bool lead_in, int post_frames, const char* suffix) {
     int missed = 0, missed_in_row = 0;
     for (int i = 0; i < post_frames && !full; ++i) {
         if (frames) {
-            while (millis() - last_t < interval_ms) delay(1);
+            while (millis() - last_t < interval_ms) {
+                webPoll();  // between frames: a page costs a frame at most
+                delay(1);
+            }
         }
         camera_fb_t* f = esp_camera_fb_get();
         if (!f) {
