@@ -516,9 +516,12 @@ void setup() {
         }
         SD_MMC.mkdir(SD_PENDING_DIR);
     }
-    // Every software restart (updates, saving a network) powers the sensor down for
-    // a second on the way, so it starts the next boot from reset.
+    // Every software restart (updates, saving a network) leaves the SD card idle
+    // and powers the sensor down for a second on the way, so it starts the next
+    // boot from reset. (E258's card stopped answering after an update restart
+    // that caught it mid-recording.)
     esp_register_shutdown_handler([] {
+        sdOff();
         cameraPowerDown();
         esp_rom_delay_us(1000 * 1000);
     });
