@@ -201,8 +201,18 @@ static void cameraOff() {
 // the camera powered down first, then a short deep sleep, whose wake-up resets
 // more of the chip than ESP.restart(). After the camera failed to start, plain
 // software restarts once looped all night without bringing it back.
+// Unmounts the SD card, so it's idle with its files closed. Deep sleep keeps
+// the card powered, and a card left mid-command can ignore the next boot's
+// init until the power is cut (seen on C375: sdmmc_card_init 0x107).
+static void sdOff() {
+    if (SD_MMC.cardType() == CARD_NONE) return;
+    SD_MMC.end();
+    Serial.println("sd: unmounted");
+}
+
 [[noreturn]] static void hardRestart(const char* why) {
     Serial.printf("restart: %s\n", why);
+    sdOff();
     cameraOff();
     esp_sleep_enable_timer_wakeup(500 * 1000);
     esp_deep_sleep_start();
@@ -270,6 +280,25 @@ static void cameraWatchdog(bool got_frame) {
     cameraOff();
     if (!initCamera()) Serial.println("camera: restart failed");
     resetCapture();
+}
+
+// Mounts the SD card in 1-bit mode (GPIO4, the flash LED, stays free). A card
+// that doesn't answer gets two more tries, the last at the slower default
+// clock, before the camera falls back to keeping clips in memory.
+static bool initSd() {
+    static const int kFreqKhz[] = {BOARD_MAX_SDMMC_FREQ, BOARD_MAX_SDMMC_FREQ, SDMMC_FREQ_DEFAULT};
+    for (int i = 0; i < 3; ++i) {
+        if (i) {
+            SD_MMC.end();
+            delay(500);
+            Serial.printf("sd: no answer, trying again (%d kHz)\n", kFreqKhz[i]);
+        }
+        if (SD_MMC.begin("/sdcard", true, false, kFreqKhz[i])) {
+            if (i) Serial.println("sd: mounted on retry");
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool initWifi() {
@@ -479,7 +508,7 @@ void setup() {
                   __DATE__, __TIME__);
     wifiSetupBegin(hostname);
 
-    if (!SD_MMC.begin("/sdcard", true)) {       // 1-bit mode, GPIO4 free
+    if (!initSd()) {
         Serial.println("SD init failed: clips will be kept in memory until uploaded");
     } else {
         if (!SD_MMC.exists(SD_RECORDINGS_DIR)) {
