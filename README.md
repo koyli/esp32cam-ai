@@ -32,7 +32,9 @@ hear, falling back to the others.
 apart, when networks are saved), the white LED flashes five times and the camera opens an access point named `<hostname>-setup` (e.g.
 `esp32cam-1a2b-setup`; the hostname is in the serial log). Join it from a phone:
 the sign-in page should open by itself (otherwise browse to `http://4.3.2.1/`).
-Pick a network and enter its password; the camera saves it and restarts. It
+Pick a network and enter its password; the camera saves it and restarts. The
+first time, it also asks you to choose a camera password (see below); after
+that, adding a network here needs that password. It
 doesn't record in setup mode. With no networks saved it waits there; otherwise
 it gives up after 5 minutes with nobody connected (a router slow to come back
 after a power cut, say), records offline, and retries Wi-Fi every 5 minutes.
@@ -46,10 +48,29 @@ every name resolves to the setup page.
 While online, `http://<ip>/wifi` does the same: add a network (saves and
 restarts) or forget one. `http://<ip>/` shows status (network, signal, free
 memory, firmware build, SD card space and clips waiting to upload) and
-`/status` the same as JSON. These pages are
-served only while the camera is idle, not while it records or uploads, and they
-have no password: anyone on the network (or the extender's) can change the
-camera's Wi-Fi networks.
+`/status` the same as JSON, and `/log` the recent log. These pages are
+served only while the camera is idle, not while it records or uploads.
+
+**Camera password.** Set on the camera, not in `config.h`: the setup page asks
+for one with the first network, and a camera set up before this has a "Camera
+password" form on `/wifi` (open until a password is set). It's stored as a salted
+hash. Once set, `/wifi`, adding or forgetting a network, "Check for update now"
+and `/snap` need it: the browser asks (any user name), or
+`curl -u :<password> ...`. In setup mode it's a field on the form instead. The
+status pages stay open. It goes over plain HTTP, so it's fine on your own
+network but not across the internet. A wrong password costs a second.
+
+To clear it, forget the last saved network and tick "Also clear the camera
+password": the camera is then back to new, and the setup page asks for a network
+and a new password. If you've forgotten it, erase the flash over USB
+(`esptool.py erase_flash`, which also wipes the saved networks), then flash
+again: an ordinary flash keeps it.
+
+**Snapshot.** `http://<ip>/snap` answers with the current frame as a JPEG, then
+records `SNAP_SECONDS` (5) of video and uploads it as `<id>_<time>_snap.avi`.
+Without an SD card it skips the clip while another is waiting to upload (the
+`X-Snap-Clip` response header says which). It's off until a camera password is
+set.
 
 ## Over-the-air updates
 

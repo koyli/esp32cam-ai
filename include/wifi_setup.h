@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <WiFi.h>
 
 // Wi-Fi networks kept in flash (NVS), chosen on the board rather than compiled
 // in: a setup access point with a captive portal when no known network
@@ -23,6 +24,9 @@ bool wifiConnect(bool apSta);
 void wifiRunPortal(uint32_t idle_ms);
 
 // Web pages while online: "/" (status), "/status" (JSON from status_json),
-// "/wifi" (add or forget networks). Call webPoll() often.
-void webBegin(String (*status_json)());
+// "/log", "/wifi" (networks and the camera password) and "/snap", which calls
+// snap to send a JPEG response (false if it sent nothing). Once a camera password
+// is set (see web_auth.h), /wifi, /snap and every change need it; /snap is off
+// until then. Call webPoll() often.
+void webBegin(String (*status_json)(), bool (*snap)(WiFiClient&));
 void webPoll();

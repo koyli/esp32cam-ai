@@ -1,6 +1,7 @@
 #include "wifi_setup.h"
 #include "config.h"
 #include "ota.h"
+#include "web_auth.h"
 
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -20,6 +21,7 @@ static bool        g_portal   = false;  // running the setup access point
 static DNSServer   g_dns;
 static String      g_wifiError;          // why the last connect failed
 static String    (*g_statusJson)() = nullptr;
+static bool      (*g_snap)(WiFiClient&) = nullptr;
 
 // Networks heard in the last scan, strongest first, for the /wifi page.
 struct SeenNet { char ssid[33]; int8_t rssi; uint8_t channel; bool ours; };
@@ -215,6 +217,9 @@ static const char* reasonPhrase(int code) {
         case 302: return "Found";
         case 303: return "See Other";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 503: return "Service Unavailable";
         default:  return "Not Found";
     }
 }
@@ -224,6 +229,14 @@ static void sendText(WiFiClient& c, int code, const char* type, const String& bo
              "Content-Length: %u\r\n\r\n",
              code, reasonPhrase(code), type, body.length());
     c.print(body);
+}
+
+// Makes the browser ask for the camera password (any user name).
+static void sendAuthRequest(WiFiClient& c) {
+    const char body[] = "This needs the camera password.\n";
+    c.printf("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"%s\", charset=\"UTF-8\"\r\n"
+             "Content-Type: text/plain\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Length: %u\r\n\r\n%s",
+             g_host, (unsigned)(sizeof(body) - 1), body);
 }
 
 static void sendRedirect(WiFiClient& c, int code, const String& location) {
@@ -293,10 +306,20 @@ static String wifiPage() {
     }
     if (g_wifiError.length()) h += "<p class=err>" + htmlEscape(g_wifiError) + "</p>";
 
+    const String passLimits = "minlength=" + String(kWebPassMin) + " maxlength=" + String(kWebPassMax);
+    const String newPassFields =
+        "<label>New camera password (" + String(kWebPassMin) + "-" + String(kWebPassMax) +
+        " characters)<input name=newpass type=password " + passLimits + " required></label>"
+        "<label>Camera password again<input name=newpass2 type=password " + passLimits + " required></label>";
     h += "<h3>Add a network</h3><form method=post action='/wifi/save'>"
          "<label>Network<input id=ssid name=ssid maxlength=32 required autocapitalize=off autocorrect=off></label>"
-         "<label>Password<input name=pass type=password maxlength=63></label>"
-         "<button>Save and restart</button></form>";
+         "<label>Password<input name=pass type=password maxlength=63></label>";
+    if (!webAuthSet())
+        h += "<p>Choose a camera password too. It protects these settings and the snapshot page; "
+             "your browser asks for it (any user name).</p>" + newPassFields;
+    else if (g_portal)
+        h += "<label>Camera password<input name=webpass type=password required></label>";
+    h += "<button>Save and restart</button></form>";
 
     if (g_nSeen) {
         h += "<h3>Networks the camera could hear</h3><p>At its last connection attempt. Tap one to fill in its "
@@ -313,11 +336,26 @@ static String wifiPage() {
         h += "<p>None.</p>";
     } else {
         h += "<table>";
-        for (const Net& n : g_nets)
+        const bool last = g_nets.size() == 1;
+        for (const Net& n : g_nets) {
             h += "<tr><td>" + htmlEscape(n.ssid) + "</td><td><form method=post action='/wifi/forget' style=margin:0>"
-                 "<input type=hidden name=ssid value=\"" + htmlEscape(n.ssid) + "\"><button>Forget</button></form></td></tr>";
+                 "<input type=hidden name=ssid value=\"" + htmlEscape(n.ssid) + "\">";
+            if (g_portal && webAuthSet())
+                h += "<input name=webpass type=password placeholder='Camera password' required>";
+            if (last && webAuthSet())
+                h += "<label><input type=checkbox name=clearpass value=1 style=width:auto> "
+                     "Also clear the camera password</label>";
+            h += "<button>Forget</button></form></td></tr>";
+        }
         h += "</table><p>The camera joins the strongest saved network it can hear. Forgetting takes effect at the "
              "next reconnect.</p>";
+    }
+    if (!g_portal) {
+        h += "<h3>Camera password</h3>";
+        if (webAuthSet()) h += "<p>Set. To change it:</p>";
+        else h += "<p class=err>None yet, so the snapshot page is off and anyone on this network can change "
+                  "these settings.</p>";
+        h += "<form method=post action='/auth/set'>" + newPassFields + "<button>Set password</button></form>";
     }
     h += "</body></html>";
     return h;
@@ -334,7 +372,7 @@ static String savedPage(const String& ssid) {
 static String statusPage() {
     String h = kHead;
     h += "<meta http-equiv=refresh content=10><title>" + htmlEscape(g_host) + "</title></head><body><h2>" +
-         htmlEscape(g_host) + "</h2><p><a href='/wifi'>Wi-Fi settings</a> &middot; <a href='/status'>JSON</a> &middot; <a href='/log'>Log</a></p>"
+         htmlEscape(g_host) + "</h2><p><a href='/wifi'>Wi-Fi settings</a> &middot; <a href='/status'>JSON</a> &middot; <a href='/log'>Log</a> &middot; <a href='/snap'>Snapshot</a></p>"
          "<form method=post action='/ota/check'><button>Check for update now</button></form><pre>";
     if (g_statusJson) h += htmlEscape(g_statusJson());
     h += "</pre></body></html>";
@@ -345,10 +383,12 @@ static void handleClient(WiFiClient c) {
     c.setTimeout(1000);  // ms (Arduino core 3.x), for readStringUntil
     String line = c.readStringUntil('\n');  // "GET /path HTTP/1.1"
     int contentLength = 0;
-    while (c.connected()) {  // headers: only Content-Length matters
+    String auth;
+    while (c.connected()) {  // headers: only Content-Length and Authorization matter
         String h = c.readStringUntil('\n');
         if (h.length() <= 1) break;
         if (h.substring(0, 15).equalsIgnoreCase("Content-Length:")) contentLength = h.substring(15).toInt();
+        else if (h.substring(0, 14).equalsIgnoreCase("Authorization:")) auth = h.substring(14);
     }
     int s1 = line.indexOf(' '), s2 = line.indexOf(' ', s1 + 1);
     String method = s1 > 0 ? line.substring(0, s1) : "GET";
@@ -366,7 +406,34 @@ static void handleClient(WiFiClient c) {
         }
     }
 
+    // With a password set, changes need it: from the browser's login prompt
+    // online, or the form's field in the setup portal (phones' sign-in windows
+    // handle login prompts badly). Without one, they're open as before, and
+    // saving a network sets one. Returns true if it refused the request.
+    auto locked = [&]() -> bool {
+        if (!webAuthSet()) return false;
+        if (auth.length() && webAuthCheckBasic(auth)) return false;
+        String p = formValue(body, "webpass");
+        if (p.length() && webAuthCheck(p)) return false;
+        if (g_portal) sendText(c, 403, "text/plain", "Wrong camera password. Go back and try again.\n");
+        else sendAuthRequest(c);
+        c.stop();
+        return true;
+    };
+    // The new password from a form, or "" with a 400 sent if it won't do.
+    auto newPassword = [&]() -> String {
+        String p = formValue(body, "newpass");
+        const char* err = nullptr;
+        if (p != formValue(body, "newpass2")) err = "The two camera passwords don't match.";
+        else if (p.length() < kWebPassMin || p.length() > kWebPassMax) err = "The camera password needs 8-63 characters.";
+        if (!err) return p;
+        sendText(c, 400, "text/plain", String(err) + " Go back and try again.\n");
+        c.stop();
+        return String();
+    };
+
     if (method == "POST" && path == "/wifi/save") {
+        if (locked()) return;
         String ssid = formValue(body, "ssid"), pass = formValue(body, "pass");
         ssid.trim();
         if (ssid.isEmpty() || ssid.length() > 32 || pass.length() > 63 || (pass.length() > 0 && pass.length() < 8)) {
@@ -374,6 +441,15 @@ static void handleClient(WiFiClient c) {
                      "Network name needs 1-32 characters; password must be empty or 8-63 characters.\n");
             c.stop();
             return;
+        }
+        if (!webAuthSet()) {
+            String np = newPassword();
+            if (np.isEmpty()) return;
+            if (!webAuthSetPassword(np)) {
+                sendText(c, 400, "text/plain", "Couldn't save the camera password.\n");
+                c.stop();
+                return;
+            }
         }
         saveNet(ssid, pass);
         Serial.printf("wifi: saved %s, restarting\n", ssid.c_str());
@@ -385,16 +461,31 @@ static void handleClient(WiFiClient c) {
         ESP.restart();
     }
     if (method == "POST" && path == "/wifi/forget") {
+        if (locked()) return;
         String ssid = formValue(body, "ssid");
         forgetNet(ssid);
         readSaved(g_nets);
         Serial.printf("wifi: forgot %s\n", ssid.c_str());
+        // With no networks left the camera is back to new: the setup page asks
+        // for a network and a new password.
+        if (g_nets.empty() && formValue(body, "clearpass") == "1") webAuthClear();
         sendRedirect(c, 303, g_portal ? "/" : "/wifi");
         c.stop();
         return;
     }
 
+    if (method == "POST" && path == "/auth/set" && !g_portal) {
+        if (locked()) return;
+        String np = newPassword();
+        if (np.isEmpty()) return;
+        if (!webAuthSetPassword(np)) sendText(c, 400, "text/plain", "Couldn't save the camera password.\n");
+        else sendRedirect(c, 303, "/wifi");
+        c.stop();
+        return;
+    }
+
     if (method == "POST" && path == "/ota/check" && !g_portal) {
+        if (locked()) return;
         otaCheckSoon();  // runs from the main loop once this request is done
         Serial.println("ota: update check requested");
         sendRedirect(c, 303, "/");
@@ -410,6 +501,19 @@ static void handleClient(WiFiClient c) {
         c.stop();
         return;
     }
+
+    if (path == "/snap") {
+        if (!webAuthSet()) {
+            sendText(c, 403, "text/plain", "Set a camera password first, at /wifi.\n");
+            c.stop();
+            return;
+        }
+        if (locked()) return;
+        if (!g_snap || !g_snap(c)) sendText(c, 503, "text/plain", "The camera gave no frame. Try again.\n");
+        c.stop();
+        return;
+    }
+    if (path == "/wifi" && locked()) return;
 
     if (path == "/log") {  // streamed: the log is too big to copy into internal RAM
         c.printf("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-cache\r\n"
@@ -431,8 +535,9 @@ static void serverBegin() {
     g_serverUp = true;
 }
 
-void webBegin(String (*status_json)()) {
+void webBegin(String (*status_json)(), bool (*snap)(WiFiClient&)) {
     g_statusJson = status_json;
+    g_snap = snap;
     serverBegin();
 }
 

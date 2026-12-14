@@ -98,7 +98,7 @@ static uint8_t* allocClipBuffer(size_t& cap) {
     return (uint8_t*)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
 }
 
-static void makeClipPath(char* out, size_t n) {
+static void makeClipPath(char* out, size_t n, const char* suffix = "") {
     char stem[48];
     time_t now = time(nullptr);
     if (timeValid()) {
@@ -106,10 +106,10 @@ static void makeClipPath(char* out, size_t n) {
         gmtime_r(&now, &tm);
         char ts[20];
         strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", &tm);
-        snprintf(stem, sizeof(stem), "%s/%s_%s", SD_RECORDINGS_DIR, device_id, ts);
+        snprintf(stem, sizeof(stem), "%s/%s_%s%s", SD_RECORDINGS_DIR, device_id, ts, suffix);
     } else {
-        snprintf(stem, sizeof(stem), "%s/%s_b%lu_%lu", SD_RECORDINGS_DIR, device_id,
-                 (unsigned long)boot_count, (unsigned long)millis());
+        snprintf(stem, sizeof(stem), "%s/%s_b%lu_%lu%s", SD_RECORDINGS_DIR, device_id,
+                 (unsigned long)boot_count, (unsigned long)millis(), suffix);
     }
     snprintf(out, n, "%s.avi", stem);
     for (int i = 1; haveSd() && SD_MMC.exists(out) && i < 100; ++i) {
@@ -210,7 +210,8 @@ static bool initWifi() {
 #define WIFI_FAIL_LED_ON  HIGH
 #endif
 
-static void recordClip();
+// lead_in: start with the ring buffer's frames from before the trigger.
+static void recordClip(bool lead_in = true, int post_frames = POST_FRAMES, const char* suffix = "");
 
 // Recording, AI calls, uploads and trail-camera runs take a long time. Drop the
 // stale frames so the next comparison isn't against a scene from a minute ago
@@ -339,6 +340,35 @@ static void sendQueuedClip() {
     resetCapture();
 }
 
+#ifndef SNAP_SECONDS
+#define SNAP_SECONDS 5
+#endif
+
+static bool snap_due = false;  // /snap asked for a clip; recorded from loop()
+
+// /snap: answers with the current frame, then (from loop(), once the request is
+// done) records SNAP_SECONDS and uploads it as <id>_<time>_snap.avi. Without an
+// SD card, skips the clip while another is waiting to upload in memory: its
+// buffer would be taken.
+static bool sendSnap(WiFiClient& c) {
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (!fb) return false;
+    const bool clip = haveSd() || !clipQueueHolding();
+    c.printf("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nCache-Control: no-store\r\n"
+             "Content-Disposition: inline; filename=\"%s_snap.jpg\"\r\nX-Snap-Clip: %s\r\n"
+             "Connection: close\r\nContent-Length: %u\r\n\r\n",
+             device_id, clip ? "recording" : "skipped, a clip is waiting to upload", (unsigned)fb->len);
+    for (size_t sent = 0; sent < fb->len && c.connected();) {
+        size_t n = c.write(fb->buf + sent, min((size_t)4096, fb->len - sent));
+        if (!n) break;
+        sent += n;
+    }
+    esp_camera_fb_return(fb);
+    Serial.printf("snap: sent a frame%s\n", clip ? ", recording a clip" : "; clip skipped, one is waiting to upload");
+    if (clip) snap_due = true;
+    return true;
+}
+
 void setup() {
     setCpuFrequencyMhz(160);  // the default 240 MHz runs warmer, for little gain here
     Serial.begin(115200);
@@ -382,7 +412,7 @@ void setup() {
         wifiRunPortal(5 * 60 * 1000UL);
         if (!initWifi()) Serial.println("wifi connect failed (continuing offline)");
     }
-    webBegin(statusJson);
+    webBegin(statusJson, sendSnap);
     otaBegin(hostname, nullptr);
 
     Serial.println("boot: recording startup clip");
@@ -392,6 +422,12 @@ void setup() {
 void loop() {
     webPoll();
     otaPoll();
+
+    if (snap_due) {
+        snap_due = false;
+        recordClip(false, SNAP_SECONDS * CLIP_FPS, "_snap");
+        sendQueuedClip();
+    }
 
     // Retry a lost link periodically, not only when a clip needs uploading, so the
     // web pages and OTA come back. As an extender, the link matters more.
@@ -446,9 +482,9 @@ void loop() {
 // Captures POST_FRAMES additional frames, writes the AVI containing the ring
 // buffer + new frames, and queues it for upload. trailcam-review on the server
 // does all the analysis.
-static void recordClip() {
+static void recordClip(bool lead_in, int post_frames, const char* suffix) {
     char avi_path[64];
-    makeClipPath(avi_path, sizeof(avi_path));
+    makeClipPath(avi_path, sizeof(avi_path), suffix);
     Serial.printf("motion: recording %s\n", avi_path);
 
     AviWriter w;
@@ -470,7 +506,7 @@ static void recordClip() {
     // Pre-trigger frames are IDLE_FPS apart and an AVI has one frame rate, so
     // each is shown several times to make the lead-in play at the same speed as
     // the rest. The repeats are index entries only, so they cost no clip room.
-    const size_t   pre         = ring.size();
+    const size_t   pre         = lead_in ? ring.size() : 0;
     const uint32_t interval_ms = 1000 / CLIP_FPS;
     uint32_t repeat = 1;
     if (pre >= 2) {
@@ -490,7 +526,7 @@ static void recordClip() {
         last_t = ring.time(i);
     }
     int missed = 0, missed_in_row = 0;
-    for (int i = 0; i < POST_FRAMES && !full; ++i) {
+    for (int i = 0; i < post_frames && !full; ++i) {
         if (frames) {
             while (millis() - last_t < interval_ms) delay(1);
         }
