@@ -313,18 +313,32 @@ static String wifiPage() {
         "<label>New camera password (" + String(kWebPassMin) + "-" + String(kWebPassMax) +
         " characters)<input name=newpass type=password " + passLimits + " required></label>"
         "<label>Camera password again<input name=newpass2 type=password " + passLimits + " required></label>";
-    h += "<h3>Add a network</h3><form method=post action='/wifi/save'>"
-         "<label>Network<input id=ssid name=ssid maxlength=32 required autocapitalize=off autocorrect=off></label>"
-         "<label>Password<input name=pass type=password maxlength=63></label>";
     const String nameField = "<label>Camera name (optional, e.g. back garden)<input name=camname maxlength=" +
                              String(kCameraNameMax) + " value=\"" + htmlEscape(cameraName()) + "\"></label>";
-    if (g_portal) h += nameField;
-    if (!webAuthSet())
-        h += "<p>Choose a camera password too. It protects these settings and the snapshot page; "
-             "your browser asks for it (any user name).</p>" + newPassFields;
-    else if (g_portal)
-        h += "<label>Camera password<input name=webpass type=password required></label>";
-    h += "<button>Save and restart</button></form>";
+    // Online with no password yet: setting one comes first, on its own, and networks can't be added
+    // until it's done (the add form would otherwise demand a network just to set the password).
+    const bool needPass = !g_portal && !webAuthSet();
+    if (needPass)
+        h += "<h3>Camera password</h3><p class=err>None yet, so the snapshot page is off and anyone on this "
+             "network can change these settings. Set one first; your browser then asks for it (any user "
+             "name).</p><form method=post action='/auth/set'>" + newPassFields +
+             "<button>Set password</button></form>";
+
+    h += "<h3>Add a network</h3>";
+    if (needPass) {
+        h += "<p>Set the camera password above first.</p>";
+    } else {
+        h += "<form method=post action='/wifi/save'>"
+             "<label>Network<input id=ssid name=ssid maxlength=32 required autocapitalize=off autocorrect=off></label>"
+             "<label>Password<input name=pass type=password maxlength=63></label>";
+        if (g_portal) h += nameField;
+        if (!webAuthSet())
+            h += "<p>Choose a camera password too. It protects these settings and the snapshot page; "
+                 "your browser asks for it (any user name).</p>" + newPassFields;
+        else if (g_portal)
+            h += "<label>Camera password<input name=webpass type=password required></label>";
+        h += "<button>Save and restart</button></form>";
+    }
 
     if (g_nSeen) {
         h += "<h3>Networks the camera could hear</h3><p>At its last connection attempt. Tap one to fill in its "
@@ -359,11 +373,9 @@ static String wifiPage() {
         h += "<h3>Camera name</h3><p>Shown in trailcam-review's reports and alerts instead of the camera's id (" +
              htmlEscape(g_host) + ").</p><form method=post action='/name'>" + nameField +
              "<button>Save name</button></form>";
-        h += "<h3>Camera password</h3>";
-        if (webAuthSet()) h += "<p>Set. To change it:</p>";
-        else h += "<p class=err>None yet, so the snapshot page is off and anyone on this network can change "
-                  "these settings.</p>";
-        h += "<form method=post action='/auth/set'>" + newPassFields + "<button>Set password</button></form>";
+        if (!needPass)
+            h += "<h3>Camera password</h3><p>Set. To change it:</p><form method=post action='/auth/set'>" +
+                 newPassFields + "<button>Set password</button></form>";
     }
     h += "</body></html>";
     return h;
