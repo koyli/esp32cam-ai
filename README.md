@@ -71,8 +71,10 @@ like the rest) powers the camera sensor down for a second and restarts through a
 short deep sleep, the nearest firmware gets to pressing the reset button.
 `/status` shows `reset_reason` (e.g. `brownout`) and `frame_age_s`, the seconds
 since the camera's last frame. If the camera fails to start or stops giving
-frames, the board stays online and retries it every minute, and restarts after
-5 minutes without frames (not while a new build is on trial).
+frames, the board stays online, retries it every minute, and after 90 s without
+frames restarts the same way (30 minutes if that didn't help last time; never
+while a new build is on trial). Before each camera start it also clocks the
+camera's control bus free, in case a restart caught the sensor mid-transfer.
 
 **Snapshot.** `http://<ip>/snap` answers with the current frame as a JPEG, then
 records `SNAP_SECONDS` (5) of video and uploads it as `<id>_<time>_snap.avi`.

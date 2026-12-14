@@ -118,7 +118,39 @@ static void makeClipPath(char* out, size_t n, const char* suffix = "") {
     }
 }
 
+// Frees the camera's control bus (SCCB, I2C-like). If a restart catches the
+// sensor mid-transfer, it holds SDA low waiting for clocks that never come, and
+// every register write fails ("I2C bus is still busy", "Failed to set frame
+// size") until someone clocks it out; powering it down via PWDN doesn't. So:
+// clock SCL until SDA is released, then send a STOP.
+static void sccbBusRecover() {
+    const int sda = SIOD_GPIO_NUM, scl = SIOC_GPIO_NUM;
+    pinMode(sda, INPUT_PULLUP);
+    pinMode(scl, OUTPUT_OPEN_DRAIN);
+    digitalWrite(scl, HIGH);
+    delayMicroseconds(10);
+    const bool stuck = digitalRead(sda) == LOW;
+    int pulses = 0;
+    while (digitalRead(sda) == LOW && pulses < 16) {
+        digitalWrite(scl, LOW);
+        delayMicroseconds(10);
+        digitalWrite(scl, HIGH);
+        delayMicroseconds(10);
+        ++pulses;
+    }
+    pinMode(sda, OUTPUT_OPEN_DRAIN);  // STOP: SDA rises while SCL is high
+    digitalWrite(sda, LOW);
+    delayMicroseconds(10);
+    digitalWrite(sda, HIGH);
+    delayMicroseconds(10);
+    pinMode(sda, INPUT);
+    pinMode(scl, INPUT);
+    if (stuck) Serial.printf("camera: control bus was stuck; %d clock pulse(s) %s\n", pulses,
+                             pulses < 16 ? "freed it" : "didn't free it");
+}
+
 static bool initCamera() {
+    sccbBusRecover();
     camera_config_t c = {};
     c.ledc_channel = LEDC_CHANNEL_0;
     c.ledc_timer   = LEDC_TIMER_0;
@@ -182,18 +214,23 @@ static void cameraOff() {
 #define CAMERA_RETRY_S 60    // then again this often
 #endif
 #ifndef CAMERA_REBOOT_S
-#define CAMERA_REBOOT_S 300  // and the board after this long
+#define CAMERA_REBOOT_S 90   // and the board after this long (restarting the camera alone rarely helps)
+#endif
+#ifndef CAMERA_REBOOT_AGAIN_S
+#define CAMERA_REBOOT_AGAIN_S 1800  // or this long, if that restart didn't help either
 #endif
 
 static uint32_t last_good_frame = 0;  // millis() of the camera's last frame
 
 // Called with whether the camera just gave a frame (or failed to start: it
 // gives none then). Without frames, restarts the camera after CAMERA_STALL_S and
-// every CAMERA_RETRY_S after, and the board after CAMERA_REBOOT_S, so a stuck
-// camera neither stays blind nor restarts the board every few seconds, and the
-// camera stays reachable over Wi-Fi meanwhile. Not the board while a new build is
+// every CAMERA_RETRY_S after, and the board (hardRestart()) after
+// CAMERA_REBOOT_S: on 2372, a camera stuck after a software restart failed every
+// re-init but started after the deep-sleep restart. If this boot was such a
+// restart already, the camera may be dead, so the next waits CAMERA_REBOOT_AGAIN_S;
+// the board stays online meanwhile either way. Not the board while a new build is
 // on trial: that would roll it back, and the stall is more likely left over from
-// the restart into it than the new build's fault.
+// the restart into it than the new build's fault; it's marked good after a minute.
 static void cameraWatchdog(bool got_frame) {
     static uint32_t last_try = 0;
     static int tries = 0;
@@ -205,7 +242,8 @@ static void cameraWatchdog(bool got_frame) {
         return;
     }
     const uint32_t since = now - last_good_frame;
-    if (since >= CAMERA_REBOOT_S * 1000UL && !otaOnTrial()) hardRestart("camera gave no frames");
+    const uint32_t reboot_s = esp_reset_reason() == ESP_RST_DEEPSLEEP ? CAMERA_REBOOT_AGAIN_S : CAMERA_REBOOT_S;
+    if (since >= reboot_s * 1000UL && !otaOnTrial()) hardRestart("camera gave no frames");
     if (since < CAMERA_STALL_S * 1000UL) return;
     if (tries && now - last_try < CAMERA_RETRY_S * 1000UL) return;
     ++tries;
