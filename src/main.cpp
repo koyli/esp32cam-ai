@@ -8,6 +8,7 @@
 #include <esp_sntp.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
+#include <esp_sleep.h>
 
 #include "config.h"
 #include "camera_pins.h"
@@ -154,38 +155,65 @@ static void cameraPowerDown() {
 
 static void resetCapture();
 
+// Stops the camera and holds the sensor powered down long enough to really
+// reset it, as a power cut would. Its own 10 ms power cycle on init isn't
+// always enough after a software restart.
+static void cameraOff() {
+    esp_camera_deinit();  // harmless if it isn't running
+    cameraPowerDown();
+    delay(1000);
+}
+
+// The fullest restart firmware can do, nearest to pressing the reset button:
+// the camera powered down first, then a short deep sleep, whose wake-up resets
+// more of the chip than ESP.restart(). After the camera failed to start, plain
+// software restarts once looped all night without bringing it back.
+[[noreturn]] static void hardRestart(const char* why) {
+    Serial.printf("restart: %s\n", why);
+    cameraOff();
+    esp_sleep_enable_timer_wakeup(500 * 1000);
+    esp_deep_sleep_start();
+}
+
 #ifndef CAMERA_STALL_S
-#define CAMERA_STALL_S 30
+#define CAMERA_STALL_S 30    // no frames this long: restart the camera
+#endif
+#ifndef CAMERA_RETRY_S
+#define CAMERA_RETRY_S 60    // then again this often
+#endif
+#ifndef CAMERA_REBOOT_S
+#define CAMERA_REBOOT_S 300  // and the board after this long
 #endif
 
-// Called with whether the camera just gave a frame. If it gives none for
-// CAMERA_STALL_S, restarts the camera; if that doesn't help, the board. Not the
-// board while a new build is on trial: that would roll it back, and the stall is
-// more likely left over from the restart into it (the old build didn't power the
-// sensor down) than the new build's fault. It keeps restarting the camera instead.
+static uint32_t last_good_frame = 0;  // millis() of the camera's last frame
+
+// Called with whether the camera just gave a frame (or failed to start: it
+// gives none then). Without frames, restarts the camera after CAMERA_STALL_S and
+// every CAMERA_RETRY_S after, and the board after CAMERA_REBOOT_S, so a stuck
+// camera neither stays blind nor restarts the board every few seconds, and the
+// camera stays reachable over Wi-Fi meanwhile. Not the board while a new build is
+// on trial: that would roll it back, and the stall is more likely left over from
+// the restart into it than the new build's fault.
 static void cameraWatchdog(bool got_frame) {
-    static uint32_t last_frame = millis();
-    static bool restarted = false;
+    static uint32_t last_try = 0;
+    static int tries = 0;
+    const uint32_t now = millis();
     if (got_frame) {
-        if (restarted) Serial.println("camera: frames again after the restart");
-        last_frame = millis();
-        restarted = false;
+        if (tries) Serial.println("camera: frames again");
+        last_good_frame = now;
+        tries = 0;
         return;
     }
-    if (millis() - last_frame < CAMERA_STALL_S * 1000UL) return;
-    if (restarted && !otaOnTrial()) {
-        Serial.printf("camera: still no frames, restarting the board\n");
-        delay(200);
-        ESP.restart();  // cameraPowerDown() runs on the way
-    }
-    Serial.printf("camera: no frames for %d s, restarting it\n", CAMERA_STALL_S);
-    esp_camera_deinit();
-    cameraPowerDown();
-    delay(500);
+    const uint32_t since = now - last_good_frame;
+    if (since >= CAMERA_REBOOT_S * 1000UL && !otaOnTrial()) hardRestart("camera gave no frames");
+    if (since < CAMERA_STALL_S * 1000UL) return;
+    if (tries && now - last_try < CAMERA_RETRY_S * 1000UL) return;
+    ++tries;
+    last_try = now;
+    Serial.printf("camera: no frames for %lu s, restarting it\n", (unsigned long)(since / 1000));
+    cameraOff();
     if (!initCamera()) Serial.println("camera: restart failed");
     resetCapture();
-    restarted = true;
-    last_frame = millis();
 }
 
 static bool initWifi() {
@@ -295,6 +323,21 @@ static String sdStatusJson() {
 }
 
 // JSON for the web status page.
+static const char* resetReason() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:   return "power on";
+        case ESP_RST_EXT:       return "reset pin";
+        case ESP_RST_SW:        return "software";
+        case ESP_RST_PANIC:     return "crash";
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT:       return "watchdog";
+        case ESP_RST_DEEPSLEEP: return "restart (deep sleep)";
+        case ESP_RST_BROWNOUT:  return "brownout";
+        default:                return "other";
+    }
+}
+
 static String statusJson() {
     String ssid = WiFi.SSID();
     for (size_t i = 0; i < ssid.length(); i++)
@@ -303,12 +346,14 @@ static String statusJson() {
     snprintf(b, sizeof(b),
              "{\"device\":\"%s\",\"hostname\":\"%s\",\"firmware\":\"%s %s\",\"build\":\"%s\",\"boot\":%lu,\"uptime_s\":%lu,"
              "\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi_dbm\":%d,\"channel\":%d,\"time_synced\":%s,"
-             "\"free_heap\":%lu,\"min_free_heap\":%lu,\"free_psram\":%lu,\"ap_clients\":%d,\"ota\":%s}",
+             "\"free_heap\":%lu,\"min_free_heap\":%lu,\"free_psram\":%lu,\"ap_clients\":%d,\"ota\":%s,"
+             "\"reset_reason\":\"%s\",\"frame_age_s\":%lu}",
              device_id, hostname, __DATE__, __TIME__, otaBuildId(), (unsigned long)boot_count, (unsigned long)(millis() / 1000),
              WiFi.status() == WL_CONNECTED ? ssid.c_str() : "", WiFi.localIP().toString().c_str(),
              WiFi.status() == WL_CONNECTED ? (int)WiFi.RSSI() : 0, (int)WiFi.channel(),
              timeValid() ? "true" : "false", (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
-             (unsigned long)ESP.getFreePsram(), extenderClients(), otaEnabled() ? "true" : "false");
+             (unsigned long)ESP.getFreePsram(), extenderClients(), otaEnabled() ? "true" : "false",
+             resetReason(), (unsigned long)((millis() - last_good_frame) / 1000));
     String out(b);
     out.setCharAt(out.length() - 1, ',');  // replace the closing brace
     return out + sdStatusJson() + "}";
@@ -386,14 +431,18 @@ void setup() {
         }
         SD_MMC.mkdir(SD_PENDING_DIR);
     }
-    esp_register_shutdown_handler(cameraPowerDown);
+    // Every software restart (updates, saving a network) powers the sensor down for
+    // a second on the way, so it starts the next boot from reset.
+    esp_register_shutdown_handler([] {
+        cameraPowerDown();
+        esp_rom_delay_us(1000 * 1000);
+    });
     if (!initCamera()) {
-        // Usually the sensor not answering on its bus: a restart often brings it
-        // back, and a new build that can't start the camera is rolled back.
-        Serial.println("camera init failed, restarting in 10 s");
-        delay(10000);
-        ESP.restart();
+        // Usually the sensor not answering on its bus. Carry on without it, so the
+        // camera stays reachable over Wi-Fi: cameraWatchdog() retries it.
+        Serial.println("camera init failed; retrying from the main loop");
     }
+    last_good_frame = millis();
     bool online = initWifi();
     // On a weak link one failed join is common, and the setup access point costs
     // 5 minutes of not recording: with networks saved, try twice more first.
@@ -412,7 +461,7 @@ void setup() {
         wifiRunPortal(5 * 60 * 1000UL);
         if (!initWifi()) Serial.println("wifi connect failed (continuing offline)");
     }
-    webBegin(statusJson, sendSnap);
+    webBegin(statusJson, sendSnap, [] { hardRestart("asked to from the web page"); });
     otaBegin(hostname, nullptr);
 
     Serial.println("boot: recording startup clip");

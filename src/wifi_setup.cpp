@@ -22,6 +22,7 @@ static DNSServer   g_dns;
 static String      g_wifiError;          // why the last connect failed
 static String    (*g_statusJson)() = nullptr;
 static bool      (*g_snap)(WiFiClient&) = nullptr;
+static void      (*g_restart)() = nullptr;
 
 // Networks heard in the last scan, strongest first, for the /wifi page.
 struct SeenNet { char ssid[33]; int8_t rssi; uint8_t channel; bool ours; };
@@ -373,7 +374,10 @@ static String statusPage() {
     String h = kHead;
     h += "<meta http-equiv=refresh content=10><title>" + htmlEscape(g_host) + "</title></head><body><h2>" +
          htmlEscape(g_host) + "</h2><p><a href='/wifi'>Wi-Fi settings</a> &middot; <a href='/status'>JSON</a> &middot; <a href='/log'>Log</a> &middot; <a href='/snap'>Snapshot</a></p>"
-         "<form method=post action='/ota/check'><button>Check for update now</button></form><pre>";
+         "<form method=post action='/ota/check'><button>Check for update now</button></form>"
+         "<form method=post action='/restart'><button>Restart camera</button>";
+    if (otaOnTrial()) h += " <b>A new build is on trial: restarting now goes back to the previous one.</b>";
+    h += "</form><pre>";
     if (g_statusJson) h += htmlEscape(g_statusJson());
     h += "</pre></body></html>";
     return h;
@@ -484,6 +488,18 @@ static void handleClient(WiFiClient c) {
         return;
     }
 
+    if (method == "POST" && path == "/restart" && !g_portal && g_restart) {
+        if (locked()) return;
+        String h = kHead;
+        h += "<meta http-equiv=refresh content='25;url=/'><title>" + htmlEscape(g_host) +
+             "</title></head><body><h2>Restarting</h2><p>Back in about 20 seconds.</p></body></html>";
+        sendText(c, 200, "text/html", h);
+        c.flush();
+        delay(300);
+        c.stop();
+        g_restart();
+    }
+
     if (method == "POST" && path == "/ota/check" && !g_portal) {
         if (locked()) return;
         otaCheckSoon();  // runs from the main loop once this request is done
@@ -535,9 +551,10 @@ static void serverBegin() {
     g_serverUp = true;
 }
 
-void webBegin(String (*status_json)(), bool (*snap)(WiFiClient&)) {
+void webBegin(String (*status_json)(), bool (*snap)(WiFiClient&), void (*restart)()) {
     g_statusJson = status_json;
     g_snap = snap;
+    g_restart = restart;
     serverBegin();
 }
 

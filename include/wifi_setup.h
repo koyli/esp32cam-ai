@@ -25,8 +25,9 @@ void wifiRunPortal(uint32_t idle_ms);
 
 // Web pages while online: "/" (status), "/status" (JSON from status_json),
 // "/log", "/wifi" (networks and the camera password) and "/snap", which calls
-// snap to send a JPEG response (false if it sent nothing). Once a camera password
-// is set (see web_auth.h), /wifi, /snap and every change need it; /snap is off
-// until then. Call webPoll() often.
-void webBegin(String (*status_json)(), bool (*snap)(WiFiClient&));
+// snap to send a JPEG response (false if it sent nothing). The status page's
+// Restart button calls restart. Once a camera password is set (see web_auth.h),
+// /wifi, /snap and every change need it; /snap is off until then. Call webPoll()
+// often.
+void webBegin(String (*status_json)(), bool (*snap)(WiFiClient&), void (*restart)());
 void webPoll();
