@@ -25,7 +25,9 @@
 #endif
 
 // Which published build this camera follows: one per PlatformIO environment.
-#ifdef TRAILCAM_BUILD
+#if defined(CAMERA_MODEL_XIAO_ESP32S3)
+#define OTA_VARIANT "xiao-esp32s3"
+#elif defined(TRAILCAM_BUILD)
 #define OTA_VARIANT "esp32cam-trailcam"
 #else
 #define OTA_VARIANT "esp32cam"

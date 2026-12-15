@@ -6,6 +6,20 @@ SD card, or into PSRAM on a camera without a working card. The cameras do no
 analysis: [trailcam-review](https://github.com/koyli/trailcam-review) on the
 server reviews the clips and sends the alerts.
 
+Motion is checked on VGA frames, 2 a second. A clip switches the sensor up while
+it records, at 5 frames a second (`CLIP_FPS`): trailcam-review samples only 2 a
+second, so detail is worth more than smoothness.
+
+| Board | Environment | Clip size (`CLIP_FRAMESIZE`) |
+|---|---|---|
+| AI-Thinker ESP32-CAM (OV2640) | `esp32cam` | XGA, 1024x768 |
+| Seeed XIAO ESP32S3 Sense (OV5640) | `xiao-esp32s3` | HD, 1280x720 |
+
+An XGA clip still starts with the VGA frames from before the trigger. The AVI
+header gives their size and each JPEG its own, which ffmpeg follows; a plain
+conversion to mp4 comes out at VGA, the first frame's size. HD is a different
+shape, and so a different view, so HD clips start at the trigger.
+
 ## Setup
 
 Copy `include/config.h.in` to `include/config.h`, fill in your credentials,

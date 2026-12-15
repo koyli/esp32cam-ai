@@ -125,6 +125,8 @@ else:
         # Must match OTA_VARIANT in src/ota.cpp.
         for d in env.get("CPPDEFINES", []):
             name = d[0] if isinstance(d, (list, tuple)) else d
+            if name == "CAMERA_MODEL_XIAO_ESP32S3":
+                return "xiao-esp32s3"
             if name == "TRAILCAM_BUILD":
                 return "esp32cam-trailcam"
         return "esp32cam"
