@@ -11,16 +11,17 @@ public:
     static constexpr int GH = 12;
 
     explicit MotionDetector(uint8_t threshold_pct);
-    // Returns number of changed cells, or -1 on decode error.
+    // Returns number of changed cells, or -1 for a damaged frame, which is ignored.
     // Triggers motion when changed cells >= threshold.
     int update(const camera_fb_t* fb);
     bool triggered(int changed_cells) const;
     // Forget the previous frame; the next update() becomes the new baseline.
-    void reset() { has_prev_ = false; }
+    void reset() { has_prev_ = false; skipped_shift_ = false; }
     int thresholdCells() const { return (GW * GH * threshold_pct_) / 100; }
 
 private:
     uint8_t threshold_pct_;
     uint8_t prev_[GW * GH];
     bool has_prev_;
+    bool skipped_shift_ = false;  // the last frame was ignored as a shifted one
 };

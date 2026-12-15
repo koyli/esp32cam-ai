@@ -10,6 +10,11 @@ Motion is checked on VGA frames, 2 a second. A clip switches the sensor up while
 it records, at 5 frames a second (`CLIP_FPS`): trailcam-review samples only 2 a
 second, so detail is worth more than smoothness.
 
+Frames damaged between the sensor and the board don't count as motion. The
+`status` line in `/log` says how many there were in the last 10 seconds
+(`damaged`): now and then one is normal, but a camera that shows them all the
+time sees nothing, so check its camera ribbon and power supply.
+
 | Board | Environment | Clip size (`CLIP_FRAMESIZE`) |
 |---|---|---|
 | AI-Thinker ESP32-CAM (OV2640) | `esp32cam` | XGA, 1024x768 |

@@ -604,8 +604,12 @@ void setup() {
     webBegin(statusJson, sendSnap, [] { hardRestart("asked to from the web page"); });
     otaBegin(hostname, nullptr);
 
-    Serial.println("boot: recording startup clip");
-    recordClip();
+    // Shows the view after the camera is put up. Not after restarts (updates, the
+    // camera watchdog), which would add a clip of nothing each time.
+    if (esp_reset_reason() == ESP_RST_POWERON) {
+        Serial.println("boot: recording startup clip");
+        recordClip();
+    }
 }
 
 void loop() {
@@ -650,18 +654,21 @@ void loop() {
     static uint32_t last_heartbeat = 0;
     static uint32_t frame_count = 0;
     static int      peak_changed = 0;
+    static int      damaged = 0;
 
     frame_count++;
     int changed = motion.update(fb);
+    if (changed < 0) ++damaged;
     if (changed > peak_changed) peak_changed = changed;
 
     uint32_t now = millis();
     if (now - last_heartbeat >= 10000) {
-        Serial.printf("status: %lu frames, peak changed %d/%d cells, heap %lu, ap clients %d\n",
-                      (unsigned long)frame_count, peak_changed, motion.thresholdCells(),
+        Serial.printf("status: %lu frames, peak changed %d/%d cells, %d damaged, heap %lu, ap clients %d\n",
+                      (unsigned long)frame_count, peak_changed, motion.thresholdCells(), damaged,
                       (unsigned long)ESP.getFreeHeap(), extenderClients());
         extenderPoll();
         peak_changed = 0;
+        damaged = 0;
         last_heartbeat = now;
     }
 

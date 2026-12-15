@@ -1,7 +1,9 @@
 #include "motion_detect.h"
+#include "jpeg_check.h"
 #include <jpeg_decoder.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 
 static constexpr uint8_t LUMA_STEP    = 16;
 static constexpr uint8_t MIN_LUMA     = 10;  // frames below this mean are treated as dark/invalid
@@ -51,6 +53,40 @@ static bool decodeLumaGrid(const camera_fb_t* fb, uint8_t* grid) {
     return true;
 }
 
+// Whether cur differs from prev only by a near-constant brightness shift from some
+// point down to the bottom, across the whole width, with nothing changed above.
+// That is one damaged bit in a JPEG that otherwise decodes: each block's
+// brightness is stored relative to the one before, so the error carries on to the
+// end. Nothing in a scene changes like that. A shift down is smaller where the
+// picture was already dark, so not every cell has to match.
+static bool isShifted(const uint8_t* cur, const uint8_t* prev) {
+    constexpr int GW = MotionDetector::GW;
+    constexpr int N  = GW * MotionDetector::GH;
+    constexpr int QUIET = 4, SPREAD = 8;
+
+    int first = 0;
+    while (first < N && abs((int)cur[first] - (int)prev[first]) <= QUIET) ++first;
+    // The shift can start partway along a row, so judge from the next one.
+    int from = (first / GW + 1) * GW;
+    if (from >= N) from = N - GW;
+
+    int16_t diff[N];
+    int n = 0;
+    for (int i = from; i < N; ++i) diff[n++] = (int)cur[i] - (int)prev[i];
+    int16_t sorted[N];
+    memcpy(sorted, diff, n * sizeof(diff[0]));
+    std::nth_element(sorted, sorted + n / 2, sorted + n);
+    const int median = sorted[n / 2];
+    if (abs(median) <= SPREAD) return false;
+
+    int close = 0;
+    for (int i = 0; i < n; ++i) {
+        if ((median > 0 ? diff[i] : -diff[i]) < QUIET) return false;
+        if (abs(diff[i] - median) <= SPREAD) ++close;
+    }
+    return close * 10 >= n * 7;
+}
+
 MotionDetector::MotionDetector(uint8_t threshold_pct)
     : threshold_pct_(threshold_pct), has_prev_(false) {
     memset(prev_, 0, sizeof(prev_));
@@ -58,15 +94,21 @@ MotionDetector::MotionDetector(uint8_t threshold_pct)
 
 int MotionDetector::update(const camera_fb_t* fb) {
     uint8_t cur[GW * GH];
-    if (!decodeLumaGrid(fb, cur)) return -1;
+    if (!jpegIntact(fb->buf, fb->len) || !decodeLumaGrid(fb, cur)) return -1;
 
     // Compute mean luma of current frame.
     uint32_t cur_sum = 0;
     for (int i = 0; i < GW * GH; ++i) cur_sum += cur[i];
     uint8_t cur_mean = (uint8_t)(cur_sum / (GW * GH));
 
-    // Reject dark frames — don't update prev_ so we compare against last valid frame.
-    if (cur_mean < MIN_LUMA) return 0;
+    // Reject dark frames, but compare the next one with them: at night the mean can
+    // hover around MIN_LUMA, and the last brighter frame may be hours old.
+    if (cur_mean < MIN_LUMA) {
+        memcpy(prev_, cur, sizeof(cur));
+        has_prev_ = true;
+        skipped_shift_ = false;
+        return 0;
+    }
 
     if (!has_prev_) {
         memcpy(prev_, cur, sizeof(cur));
@@ -82,6 +124,7 @@ int MotionDetector::update(const camera_fb_t* fb) {
     if (global_shift < 0) global_shift = -global_shift;
     if (global_shift > GLOBAL_SHIFT) {
         memcpy(prev_, cur, sizeof(cur));
+        skipped_shift_ = false;
         return 0;
     }
 
@@ -91,6 +134,12 @@ int MotionDetector::update(const camera_fb_t* fb) {
         if (diff < 0) diff = -diff;
         if (diff > LUMA_STEP) changed++;
     }
+    // Ignored once only, keeping prev_: if the next frame is the same, it's real.
+    if (triggered(changed) && !skipped_shift_ && isShifted(cur, prev_)) {
+        skipped_shift_ = true;
+        return -1;
+    }
+    skipped_shift_ = false;
     memcpy(prev_, cur, sizeof(cur));
     return changed;
 }
