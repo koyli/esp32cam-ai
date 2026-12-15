@@ -83,7 +83,7 @@ static void stopTime() {
 static bool haveSd() { return SD_MMC.cardType() != CARD_NONE; }
 
 #ifndef MEM_CLIP_MAX_KB
-#define MEM_CLIP_MAX_KB 2560   // about the biggest clips seen; longer ones are cut short
+#define MEM_CLIP_MAX_KB BOARD_MEM_CLIP_MAX_KB   // longer clips are cut short
 #endif
 // PSRAM left free while recording a clip into memory, for everything else.
 static constexpr size_t MEM_CLIP_RESERVE = 256 * 1024;
@@ -150,6 +150,47 @@ static void sccbBusRecover() {
                              pulses < 16 ? "freed it" : "didn't free it");
 }
 
+// Motion detection runs on small frames; a clip switches the sensor up to
+// CLIP_FRAMESIZE while it records.
+static constexpr framesize_t IDLE_FRAMESIZE = FRAMESIZE_VGA;
+#ifndef CLIP_FRAMESIZE
+#define CLIP_FRAMESIZE BOARD_CLIP_FRAMESIZE
+#endif
+
+static bool idle_size_set = false;  // the sensor is known to be at IDLE_FRAMESIZE
+
+// Whether a JPEG is w x h, from its frame header. The driver can't say: it labels
+// every frame with the size last set, including ones captured before that.
+static bool jpegIs(const uint8_t* p, size_t len, uint16_t w, uint16_t h) {
+    for (size_t i = 2; i + 9 < len && p[i] == 0xFF;) {
+        const uint8_t marker = p[i + 1];
+        if (marker >= 0xC0 && marker <= 0xC2)
+            return ((p[i + 5] << 8) | p[i + 6]) == h && ((p[i + 7] << 8) | p[i + 8]) == w;
+        i += 2 + ((p[i + 2] << 8) | p[i + 3]);
+    }
+    return false;
+}
+
+// Switches the sensor and throws away frames until one arrives at the new size.
+static bool setFrameSize(framesize_t size) {
+    sensor_t* s = esp_camera_sensor_get();
+    if (!s) return false;
+    const uint32_t t0 = millis();
+    idle_size_set = false;
+    const bool accepted = s->set_framesize(s, size) == 0;
+    bool ok = false;
+    while (accepted && !ok && millis() - t0 < 2000) {
+        camera_fb_t* fb = esp_camera_fb_get();
+        if (!fb) break;  // a driver timeout of seconds: don't wait for another
+        ok = jpegIs(fb->buf, fb->len, resolution[size].width, resolution[size].height);
+        esp_camera_fb_return(fb);
+    }
+    Serial.printf("camera: %s %ux%u after %lu ms\n", ok ? "at" : "failed to switch to",
+                  resolution[size].width, resolution[size].height, (unsigned long)(millis() - t0));
+    if (size == IDLE_FRAMESIZE) idle_size_set = ok;
+    return ok;
+}
+
 static bool initCamera() {
     sccbBusRecover();
     camera_config_t c = {};
@@ -169,12 +210,16 @@ static bool initCamera() {
     c.pin_reset = RESET_GPIO_NUM;
     c.xclk_freq_hz = 20000000;
     c.pixel_format = PIXFORMAT_JPEG;
-    c.frame_size   = FRAMESIZE_VGA;
+    // The driver sizes its frame buffers here, once, so start at the clip size:
+    // started at VGA, bigger frames would be cut off.
+    c.frame_size   = CLIP_FRAMESIZE;
     c.jpeg_quality = 12;
     c.fb_count     = 2;
     c.fb_location  = CAMERA_FB_IN_PSRAM;
     c.grab_mode    = CAMERA_GRAB_LATEST;
-    return esp_camera_init(&c) == ESP_OK;
+    if (esp_camera_init(&c) != ESP_OK) return false;
+    setFrameSize(IDLE_FRAMESIZE);  // if this fails, loop() tries again
+    return true;
 }
 
 // PWDN high powers the OV2640 down. Also run at every software restart, so the
@@ -286,6 +331,11 @@ static void cameraWatchdog(bool got_frame) {
 // that doesn't answer gets two more tries, the last at the slower default
 // clock, before the camera falls back to keeping clips in memory.
 static bool initSd() {
+#ifdef SD_CLK_GPIO_NUM
+    pinMode(SD_CS_GPIO_NUM, OUTPUT);
+    digitalWrite(SD_CS_GPIO_NUM, HIGH);
+    SD_MMC.setPins(SD_CLK_GPIO_NUM, SD_CMD_GPIO_NUM, SD_D0_GPIO_NUM);
+#endif
     static const int kFreqKhz[] = {BOARD_MAX_SDMMC_FREQ, BOARD_MAX_SDMMC_FREQ, SDMMC_FREQ_DEFAULT};
     for (int i = 0; i < 3; ++i) {
         if (i) {
@@ -316,11 +366,11 @@ static bool initWifi() {
 #define IDLE_FPS 2
 #endif
 #ifndef CLIP_FPS
-#define CLIP_FPS 15
+#define CLIP_FPS 5
 #endif
 #ifndef WIFI_FAIL_LED_PIN
-#define WIFI_FAIL_LED_PIN 4
-#define WIFI_FAIL_LED_ON  HIGH
+#define WIFI_FAIL_LED_PIN BOARD_WIFI_FAIL_LED_PIN
+#define WIFI_FAIL_LED_ON  BOARD_WIFI_FAIL_LED_ON
 #endif
 
 // lead_in: start with the ring buffer's frames from before the trigger.
@@ -446,6 +496,7 @@ static String statusJson() {
 
 // Five flashes so a failed connection shows without a serial cable.
 static void blinkWifiFailed() {
+    if (WIFI_FAIL_LED_PIN < 0) return;
     pinMode(WIFI_FAIL_LED_PIN, OUTPUT);
     for (int i = 0; i < 5; ++i) {
         digitalWrite(WIFI_FAIL_LED_PIN, WIFI_FAIL_LED_ON);
@@ -584,6 +635,14 @@ void loop() {
     if (millis() - last_frame < 1000 / IDLE_FPS) { delay(10); return; }
     last_frame = millis();
 
+    // Left at the clip size by a failed switch: the frames would be too big for
+    // the ring and the next clip's lead-in. Retried every so often.
+    static uint32_t last_size_try = 0;
+    if (!idle_size_set && millis() - last_size_try >= 5000) {
+        setFrameSize(IDLE_FRAMESIZE);
+        last_size_try = millis();
+    }
+
     camera_fb_t* fb = esp_camera_fb_get();
     cameraWatchdog(fb != nullptr);
     if (!fb) { delay(10); return; }
@@ -621,6 +680,22 @@ void loop() {
 // buffer + new frames, and queues it for upload. trailcam-review on the server
 // does all the analysis.
 static void recordClip(bool lead_in, int post_frames, const char* suffix) {
+    // Back to the small size on every way out.
+    struct IdleSize { ~IdleSize() { setFrameSize(IDLE_FRAMESIZE); } } back_to_idle;
+    const bool big = setFrameSize(CLIP_FRAMESIZE);
+    if (!big) setFrameSize(IDLE_FRAMESIZE);  // record at the small size, then
+    const resolution_info_t& idle = resolution[IDLE_FRAMESIZE];
+    const resolution_info_t& clip = resolution[big ? CLIP_FRAMESIZE : IDLE_FRAMESIZE];
+
+    // The lead-in frames are smaller than the clip's. Each JPEG carries its own
+    // size and ffmpeg (so trailcam-review) follows the change, as long as the AVI
+    // header has the first frames' size: with a taller one it takes them for
+    // interlaced half-frames. But a different shape is also a different view of
+    // the scene, which would look like motion everywhere, so then no lead-in.
+    const size_t pre = lead_in && idle.width * clip.height == idle.height * clip.width ? ring.size() : 0;
+    const uint16_t avi_w = pre ? idle.width : clip.width;
+    const uint16_t avi_h = pre ? idle.height : clip.height;
+
     char avi_path[64];
     makeClipPath(avi_path, sizeof(avi_path), suffix);
     Serial.printf("motion: recording %s\n", avi_path);
@@ -628,11 +703,11 @@ static void recordClip(bool lead_in, int post_frames, const char* suffix) {
     AviWriter w;
     uint8_t* mem = nullptr;  // the clip, when there's no SD card
     if (haveSd()) {
-        if (!w.begin(avi_path, 640, 480)) return;
+        if (!w.begin(avi_path, avi_w, avi_h)) return;
     } else {
         size_t cap;
         mem = allocClipBuffer(cap);
-        if (!w.begin(mem, cap, 640, 480)) {
+        if (!w.begin(mem, cap, avi_w, avi_h)) {
             if (mem) heap_caps_free(mem);
             Serial.println("motion: no memory for a clip");
             resetCapture();
@@ -644,7 +719,6 @@ static void recordClip(bool lead_in, int post_frames, const char* suffix) {
     // Pre-trigger frames are IDLE_FPS apart and an AVI has one frame rate, so
     // each is shown several times to make the lead-in play at the same speed as
     // the rest. The repeats are index entries only, so they cost no clip room.
-    const size_t   pre         = lead_in ? ring.size() : 0;
     const uint32_t interval_ms = 1000 / CLIP_FPS;
     uint32_t repeat = 1;
     if (pre >= 2) {

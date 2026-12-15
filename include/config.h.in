@@ -71,18 +71,22 @@ static const WifiCred WIFI_CREDS[] = {
 
 // Flashes 5 times if Wi-Fi fails at boot. GPIO4 is the white flash LED. For the
 // small red LED on the back of the board, use 33 and LOW.
-#define WIFI_FAIL_LED_PIN  4
-#define WIFI_FAIL_LED_ON   HIGH
+// #define WIFI_FAIL_LED_PIN  4
+// #define WIFI_FAIL_LED_ON   HIGH
 
 // ---------------- Capture --------------
 // Frames per second checked for motion while idle, and recorded after a trigger.
 #define IDLE_FPS          2
-#define CLIP_FPS          15
+#define CLIP_FPS          5
+// Clips are recorded bigger than the VGA frames checked for motion: by default
+// XGA (1024x768) on the ESP32-CAM and HD (1280x720) on the XIAO ESP32S3 Sense.
+// #define CLIP_FRAMESIZE    FRAMESIZE_SVGA
 
 // Ring buffer holds the most recent PRE_FRAMES, taken at IDLE_FPS; on a motion
-// trigger we also record POST_FRAMES afterward, at CLIP_FPS.
+// trigger we also record POST_FRAMES afterward, at CLIP_FPS. If the clip size has
+// a different shape from VGA (HD does), the clip starts at the trigger instead.
 #define PRE_FRAMES        4
-#define POST_FRAMES       150
+#define POST_FRAMES       50
 
 // Motion detection: pixel-difference threshold as a percentage of the frame.
 // A frame whose downsampled luma differs from the previous by more than this

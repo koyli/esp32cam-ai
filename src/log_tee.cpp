@@ -1,5 +1,12 @@
 #include "log_tee.h"
-#undef Serial  // below, the real port is Serial0
+#undef Serial  // below, the real port is PORT
+
+// Boards with only native USB (XIAO ESP32S3) have their console there.
+#if ARDUINO_USB_CDC_ON_BOOT
+#define PORT HWCDCSerial
+#else
+#define PORT Serial0
+#endif
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -56,20 +63,23 @@ static int idfLog(const char* fmt, va_list args) {
 }
 
 void LogTee::begin(unsigned long baud) {
-    Serial0.begin(baud);
+    PORT.begin(baud);
+#if ARDUINO_USB_CDC_ON_BOOT
+    PORT.setTxTimeoutMs(0);  // never wait for a computer that isn't reading
+#endif
     if (!g_buf) g_buf = (char*)heap_caps_malloc(LOG_TEE_BYTES, MALLOC_CAP_SPIRAM);
-    if (!g_buf) Serial0.println("log: no PSRAM for the log buffer; /log will be empty");
+    if (!g_buf) PORT.println("log: no PSRAM for the log buffer; /log will be empty");
     esp_log_set_vprintf(idfLog);
 }
 
 size_t LogTee::write(uint8_t c) {
     capture((const char*)&c, 1);
-    return Serial0.write(c);
+    return PORT.write(c);
 }
 
 size_t LogTee::write(const uint8_t* buf, size_t len) {
     capture((const char*)buf, len);
-    return Serial0.write(buf, len);
+    return PORT.write(buf, len);
 }
 
 size_t logTeeSize() { return g_used; }
