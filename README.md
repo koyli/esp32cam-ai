@@ -101,8 +101,8 @@ frames restarts the same way (up to 3 times in a row, then every 30 minutes; nev
 while a new build is on trial). Before each camera start it also clocks the
 camera's control bus free, in case a restart caught the sensor mid-transfer.
 
-**Snapshot.** `http://<ip>/snap` answers with the current frame as a JPEG, then
-records `SNAP_SECONDS` (5) of video and uploads it as `<id>_<time>_snap.avi`.
+**Snapshot.** `http://<ip>/snap` answers with a frame at the clip size as a
+JPEG, then records `SNAP_SECONDS` (5) of video and uploads it as `<id>_<time>_snap.avi`.
 Without an SD card it skips the clip while another is waiting to upload (the
 `X-Snap-Clip` response header says which). It's off until a camera password is
 set.

@@ -524,14 +524,34 @@ static void sendQueuedClip() {
 #ifndef SNAP_SECONDS
 #define SNAP_SECONDS 5
 #endif
+#ifndef SNAP_SETTLE_MS
+#define SNAP_SETTLE_MS 1200  // for the exposure to settle at the clip size
+#endif
 
+static bool recording = false;  // in recordClip(), which sets the frame size itself
 static bool snap_due = false;  // /snap asked for a clip; recorded from loop()
 
-// /snap: answers with the current frame, then (from loop(), once the request is
+// /snap: answers with a frame at the clip size, then (from loop(), once the request is
 // done) records SNAP_SECONDS and uploads it as <id>_<time>_snap.avi. Without an
 // SD card, skips the clip while another is waiting to upload in memory: its
 // buffer would be taken.
 static bool sendSnap(WiFiClient& c) {
+    // While a clip records, its size is already set and mustn't change midway.
+    struct BigFrame {
+        const bool on = !recording;
+        BigFrame() { if (on) setFrameSize(CLIP_FRAMESIZE); }
+        ~BigFrame() {
+            if (!on) return;
+            setFrameSize(IDLE_FRAMESIZE);
+            resetCapture();
+        }
+    } big_frame;
+    // The first frames after a size change come out several times too dark.
+    for (const uint32_t t0 = millis(); big_frame.on && millis() - t0 < SNAP_SETTLE_MS;) {
+        camera_fb_t* early = esp_camera_fb_get();
+        if (!early) return false;
+        esp_camera_fb_return(early);
+    }
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) return false;
     const bool clip = haveSd() || !clipQueueHolding();
@@ -688,7 +708,8 @@ void loop() {
 // does all the analysis.
 static void recordClip(bool lead_in, int post_frames, const char* suffix) {
     // Back to the small size on every way out.
-    struct IdleSize { ~IdleSize() { setFrameSize(IDLE_FRAMESIZE); } } back_to_idle;
+    struct IdleSize { ~IdleSize() { setFrameSize(IDLE_FRAMESIZE); recording = false; } } back_to_idle;
+    recording = true;
     const bool big = setFrameSize(CLIP_FRAMESIZE);
     if (!big) setFrameSize(IDLE_FRAMESIZE);  // record at the small size, then
     const resolution_info_t& idle = resolution[IDLE_FRAMESIZE];
